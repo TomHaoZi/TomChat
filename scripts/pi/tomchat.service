@@ -7,13 +7,15 @@ Wants=network-online.target
 Type=simple
 User=tomchat
 Group=tomchat
-WorkingDirectory=/opt/tomchat
+WorkingDirectory=__TOMCHAT_ROOT__
 Environment=TOMCHAT_HOST=0.0.0.0
 Environment=TOMCHAT_PORT=8765
-Environment=TOMCHAT_DB=/var/lib/tomchat/server.db
+Environment=TOMCHAT_DB=__TOMCHAT_DATA__/server.db
 Environment=TOMCHAT_LOG=WARNING
+Environment=TOMCHAT_MAX_USERS=128
+Environment=TOMCHAT_REGISTER_PER_HOUR=20
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/tomchat/.venv/bin/python -m src.server --host 0.0.0.0 --port 8765 --db /var/lib/tomchat/server.db
+ExecStart=__TOMCHAT_ROOT__/.venv/bin/python -m src.server --host 0.0.0.0 --port 8765 --db __TOMCHAT_DATA__/server.db
 Restart=always
 RestartSec=1
 LimitNOFILE=65535

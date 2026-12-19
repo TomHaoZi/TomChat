@@ -46,9 +46,14 @@ python3 -m venv "$ROOT/.venv"
 chown -R tomchat:tomchat "$ROOT" "$DATA"
 chmod 750 "$DATA"
 
-install -m 644 "$SRC_DIR/scripts/pi/tomchat.service" /etc/systemd/system/tomchat.service
+sed \
+  -e "s|__TOMCHAT_ROOT__|${ROOT}|g" \
+  -e "s|__TOMCHAT_DATA__|${DATA}|g" \
+  "$SRC_DIR/scripts/pi/tomchat.service" > /etc/systemd/system/tomchat.service
+chmod 644 /etc/systemd/system/tomchat.service
 systemctl daemon-reload
-systemctl enable --now tomchat.service
+systemctl enable tomchat.service
+systemctl restart tomchat.service
 
 echo "TomChat 已监听 0.0.0.0:8765"
 systemctl --no-pager --full status tomchat.service || true

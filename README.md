@@ -216,7 +216,11 @@ sudo bash scripts/pi/install.sh
 sudo bash scripts/pi/install-tunnel.sh
 ```
 
-`install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。`install-tunnel.sh` 安装 `cloudflared` 快速隧道，公网地址写在 `/var/lib/tomchat/public-url.txt`。快速隧道域名在进程重启后可能变化；要固定域名，需要自己的 Cloudflare 命名隧道。局域网能直连时不要走隧道。
+`cleanup.sh` 会先把旧 ECNUchat 数据备份到 `/var/backups/tomchat-legacy/`，再删除旧服务和目录，并停用旧的 Tailscale 穿透。SSH 与 Wi-Fi 保留。
+
+`install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。可用 `TOMCHAT_ROOT` 和 `TOMCHAT_DATA` 改路径。专用机会限制注册数量和频率，避免公网地址被扫到后把磁盘写满。
+
+`install-tunnel.sh` 安装 `cloudflared` 快速隧道，公网地址写在 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。快速隧道域名本身仍可能变化；要固定域名，需要自己的 Cloudflare 命名隧道。局域网能直连时不要走隧道。
 
 Alice 和 Bob 的终端单聊要先通过好友申请。Alice 这边：
 

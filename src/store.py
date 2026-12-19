@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -783,7 +784,8 @@ class ServerStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         _tune_sqlite(self.conn, cache_kib=65536)
-        self._friend_cache: dict[tuple[str, str], bool] = {}
+        self._friend_cache: OrderedDict[tuple[str, str], bool] = OrderedDict()
+        self._friend_cache_limit = 4096
         self._hidden_online: set[str] | None = None
         self._init()
 
@@ -928,6 +930,10 @@ class ServerStore:
             "SELECT 1 FROM users WHERE username=?", (username,)
         ).fetchone()
         return row is not None
+
+    def user_count(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()
+        return int(row[0]) if row else 0
 
     def create_user(
         self,
@@ -1637,10 +1643,14 @@ class ServerStore:
         key = pair_key(left, right)
         cached = self._friend_cache.get(key)
         if cached is not None:
+            self._friend_cache.move_to_end(key)
             return cached
         rel = self.relation(left, right)
         friends = rel is not None and rel["status"] == "accepted"
         self._friend_cache[key] = friends
+        self._friend_cache.move_to_end(key)
+        while len(self._friend_cache) > self._friend_cache_limit:
+            self._friend_cache.popitem(last=False)
         return friends
 
     def friend_names(self, username: str) -> list[str]:

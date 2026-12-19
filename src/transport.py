@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import ipaddress
 import socket
 from typing import Any
 from urllib.parse import urlparse
@@ -15,6 +16,14 @@ OPEN_TIMEOUT = 8
 CLOSE_TIMEOUT = 5
 WRITE_LIMIT = 1024 * 1024
 MAX_QUEUE = 32
+
+
+def _is_ipv6_literal(value: str) -> bool:
+    try:
+        ipaddress.IPv6Address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def websocket_uri(host: str, port: int = 8765) -> str:
@@ -41,6 +50,8 @@ def websocket_uri(host: str, port: int = 8765) -> str:
             rest = raw[end + 1 :]
             if rest.startswith(":") and rest[1:].isdigit():
                 explicit_port = int(rest[1:])
+    elif _is_ipv6_literal(raw):
+        hostname = f"[{raw}]"
     elif raw.count(":") == 1:
         maybe_host, maybe_port = raw.rsplit(":", 1)
         if maybe_port.isdigit():
@@ -49,7 +60,15 @@ def websocket_uri(host: str, port: int = 8765) -> str:
 
     use_port = explicit_port if explicit_port is not None else int(port)
     name = hostname.strip("[]").lower()
-    tunnel_host = name.endswith(".trycloudflare.com") or name.endswith(".cfargotunnel.com")
+    tunnel_host = name.endswith(
+        (
+            ".trycloudflare.com",
+            ".cfargotunnel.com",
+            ".lhr.life",
+            ".localhost.run",
+            ".serveo.net",
+        )
+    )
     if tunnel_host and explicit_port is None and use_port in {80, 443, 8765}:
         return f"wss://{hostname}"
     if use_port == 443:

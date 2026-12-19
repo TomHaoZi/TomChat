@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+import time
 from typing import Any
 
 import websockets
@@ -96,6 +97,16 @@ UNSOLICITED_TYPES = {
 }
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
 class RequestSocket:
     """给响应透明附加 request_id，同时保持推送消息不带关联 ID。"""
 
@@ -146,6 +157,9 @@ class ChatServer:
         self.store = store
         self.online: dict[str, Any] = {}
         self.pending_challenge: dict[int, tuple[str, bytes]] = {}
+        self.max_users = _env_int("TOMCHAT_MAX_USERS", 0)
+        self.register_per_hour = _env_int("TOMCHAT_REGISTER_PER_HOUR", 0)
+        self._register_hits: dict[str, list[float]] = {}
 
     async def handler(self, ws: Any) -> None:
         tune_tcp(ws)
@@ -269,11 +283,40 @@ class ChatServer:
             await ws.send(dumps(error_msg(f"未知类型 {typ}")))
         return username
 
+    def _allow_register(self, ws: Any) -> bool:
+        if self.register_per_hour <= 0:
+            return True
+        peer = getattr(ws, "remote_address", None)
+        ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        now = time.monotonic()
+        window = 3600.0
+        hits = [stamp for stamp in self._register_hits.get(ip, []) if now - stamp < window]
+        if len(hits) >= self.register_per_hour:
+            self._register_hits[ip] = hits
+            return False
+        hits.append(now)
+        self._register_hits[ip] = hits
+        if len(self._register_hits) > 4096:
+            stale = [
+                key
+                for key, stamps in self._register_hits.items()
+                if not stamps or now - stamps[-1] >= window
+            ]
+            for key in stale:
+                self._register_hits.pop(key, None)
+        return True
+
     async def on_register(self, ws: Any, msg: dict[str, Any]) -> str | None:
         username = msg.get("username", "")
         validate_username(username)
         if self.store.user_exists(username):
             await ws.send(dumps(error_msg("用户名已存在")))
+            return None
+        if self.max_users > 0 and self.store.user_count() >= self.max_users:
+            await ws.send(dumps(error_msg("服务器注册名额已满")))
+            return None
+        if not self._allow_register(ws):
+            await ws.send(dumps(error_msg("注册过于频繁，请稍后再试")))
             return None
         ik_sign_pub = b64d(msg["ik_sign_pub"])
         ik_dh_pub = b64d(msg["ik_dh_pub"])

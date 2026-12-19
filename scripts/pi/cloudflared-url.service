@@ -1,0 +1,15 @@
+[Unit]
+Description=Record TomChat public tunnel URL
+After=tomchat-tunnel.service
+Requires=tomchat-tunnel.service
+
+[Service]
+Type=simple
+User=tomchat
+Group=tomchat
+ExecStart=/opt/tomchat/scripts/pi/write-public-url.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

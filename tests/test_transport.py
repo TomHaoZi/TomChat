@@ -13,6 +13,9 @@ def test_websocket_uri_lan_and_tunnel() -> None:
     assert websocket_uri("demo.trycloudflare.com", 443) == "wss://demo.trycloudflare.com"
     assert websocket_uri("chat.example.com", 443) == "wss://chat.example.com"
     assert websocket_uri("chat.example.com", 80) == "ws://chat.example.com"
+    assert websocket_uri("::1", 8765) == "ws://[::1]:8765"
+    assert websocket_uri("[::1]:8765", 1) == "ws://[::1]:8765"
+    assert websocket_uri("abcd.lhr.life", 8765) == "wss://abcd.lhr.life"
 
 
 def test_low_latency_socket_flags() -> None:

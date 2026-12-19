@@ -80,3 +80,13 @@ def test_offline_queue_can_delete_only_delivered_prefix(tmp_path) -> None:
     store.delete_offline(rows[0][0])
     assert [payload for _, payload in store.list_offline("bob")] == ["two"]
     store.close()
+
+
+def test_friend_cache_stays_bounded(tmp_path) -> None:
+    store = ServerStore(tmp_path / "server.db")
+    store._friend_cache_limit = 2
+    assert store.are_friends("alice", "bob") is False
+    assert store.are_friends("alice", "carol") is False
+    assert store.are_friends("alice", "dave") is False
+    assert len(store._friend_cache) == 2
+    store.close()
