@@ -13,6 +13,7 @@ OLD_UNITS=(
   ecnuchat-cn.service
   tomchat-tunnel.service
   tomchat-tunnel-url.service
+  tomchat-lhr.service
   tailscaled.service
   wayvnc.service
   wayvnc-control.service

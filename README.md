@@ -200,7 +200,7 @@ python3 -m src.client --user carol --password password123 --host 127.0.0.1 --por
 
 服务器只转发密文，适合放到一台专用树莓派上。同一局域网优先直连 `ws://树莓派IP:8765`，这条路时延最低。外网客户端走穿透后的 `wss://` 地址。
 
-登录框的服务器栏可以填 `192.168.0.180`、`wss://域名`，或 Cloudflare 快速隧道给出的 `https://….trycloudflare.com`。端口 `443` 会自动改成 `wss`。终端也可以写：
+登录框的服务器栏可以填 `192.168.0.180`、`wss://域名`，或穿透给出的 `https://` 地址。端口 `443` 会自动改成 `wss`。终端也可以写：
 
 ```bash
 python3 -m src.client --user alice --password password123 --uri wss://你的穿透域名
@@ -220,7 +220,7 @@ sudo bash scripts/pi/install-tunnel.sh
 
 `install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。可用 `TOMCHAT_ROOT` 和 `TOMCHAT_DATA` 改路径。专用机会限制注册数量和频率，避免公网地址被扫到后把磁盘写满。
 
-`install-tunnel.sh` 安装 `cloudflared` 快速隧道，公网地址写在 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。快速隧道域名本身仍可能变化；要固定域名，需要自己的 Cloudflare 命名隧道。局域网能直连时不要走隧道。
+`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。公网地址写在 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。免费隧道域名本身仍可能变化；要固定域名，需要自己的命名隧道。局域网能直连时不要走隧道。
 
 Alice 和 Bob 的终端单聊要先通过好友申请。Alice 这边：
 
