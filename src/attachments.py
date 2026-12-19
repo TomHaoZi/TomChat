@@ -23,7 +23,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from src.voice import format_duration, read_voice
 
 MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024
-FILE_PLAIN_CHUNK = 8 * 1024 * 1024
+# 免费穿透扛不住接近 256KiB 的单帧。新文件按 48KiB 切开。
+# 已经发出去的旧文件仍按 8MiB 分片读取。
+FILE_PLAIN_CHUNK = 48 * 1024
+LEGACY_PLAIN_CHUNK = 8 * 1024 * 1024
 FILE_LIMIT_LABEL = "8GiB"
 FILE_KEY_LEN = 32
 FILE_ID_LEN = 16
@@ -57,22 +60,47 @@ class SealedFile:
     chunks: list[bytes]
 
 
+def _chunk_count(size: int, stride: int) -> int:
+    if size == 0:
+        return 1
+    return (size + stride - 1) // stride
+
+
 def expected_chunks(size: int) -> int:
     if isinstance(size, bool) or not isinstance(size, int):
         raise AttachmentError("文件大小无效")
     if size < 0 or size > MAX_FILE_BYTES:
         raise AttachmentError(f"文件超过 {FILE_LIMIT_LABEL}")
-    if size == 0:
-        return 1
-    return (size + FILE_PLAIN_CHUNK - 1) // FILE_PLAIN_CHUNK
+    return _chunk_count(size, FILE_PLAIN_CHUNK)
+
+
+def legacy_chunks(size: int) -> int:
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise AttachmentError("文件大小无效")
+    if size < 0 or size > MAX_FILE_BYTES:
+        raise AttachmentError(f"文件超过 {FILE_LIMIT_LABEL}")
+    return _chunk_count(size, LEGACY_PLAIN_CHUNK)
+
+
+def chunks_allowed(size: int, chunks: int) -> bool:
+    return chunks in {expected_chunks(size), legacy_chunks(size)}
+
+
+def plain_chunk_size(size: int, chunks: int) -> int:
+    if chunks == expected_chunks(size):
+        return FILE_PLAIN_CHUNK
+    if chunks == legacy_chunks(size):
+        return LEGACY_PLAIN_CHUNK
+    raise AttachmentError("分片数量不对")
 
 
 def plaintext_len(size: int, chunks: int, index: int) -> int:
     if index < 0 or index >= chunks:
         raise AttachmentError("分片序号无效")
+    stride = plain_chunk_size(size, chunks)
     if index < chunks - 1:
-        return FILE_PLAIN_CHUNK
-    return size - FILE_PLAIN_CHUNK * (chunks - 1)
+        return stride
+    return size - stride * (chunks - 1)
 
 
 def cipher_len(size: int, chunks: int, index: int) -> int:
@@ -110,7 +138,7 @@ def encrypt_chunk(meta: FileMeta, index: int, piece: bytes) -> bytes:
 
 def read_plain_chunk(fd: int, meta: FileMeta, index: int) -> bytes:
     want = plaintext_len(meta.size, meta.chunks, index)
-    piece = os.pread(fd, want, index * FILE_PLAIN_CHUNK)
+    piece = os.pread(fd, want, index * plain_chunk_size(meta.size, meta.chunks))
     if len(piece) != want:
         raise AttachmentError("文件读取中断")
     return piece
@@ -349,7 +377,7 @@ def seal_bytes(data: bytes, name: str, mime: str | None = None) -> SealedFile:
     aes = AESGCM(key)
     chunks: list[bytes] = []
     for index in range(chunks_n):
-        start = index * FILE_PLAIN_CHUNK
+        start = index * plain_chunk_size(len(raw), chunks_n)
         piece = raw[start : start + plaintext_len(len(raw), chunks_n, index)]
         chunks.append(
             aes.encrypt(
@@ -406,7 +434,7 @@ def meta_from_dict(data: object) -> FileMeta:
     chunks = data.get("chunks")
     if isinstance(size, bool) or not isinstance(size, int) or isinstance(chunks, bool) or not isinstance(chunks, int):
         raise AttachmentError("文件大小无效")
-    if chunks != expected_chunks(size):
+    if not chunks_allowed(size, chunks):
         raise AttachmentError("分片数量不对")
     name = data.get("name")
     mime = data.get("mime")

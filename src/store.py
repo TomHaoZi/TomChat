@@ -16,13 +16,13 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from src.attachments import FILE_PLAIN_CHUNK, GCM_TAG_LEN, cipher_len
+from src.attachments import GCM_TAG_LEN, LEGACY_PLAIN_CHUNK, cipher_len
 from src.double_ratchet import RatchetState
 from src.prekeys import IdentityKeys, OneTimePrekey, PqOneTimePrekey, SignedPrekey
 from src.protocol import b64d, b64e, decode_group_state, encode_group_state
 
 _BLOB_ID = re.compile(r"^[0-9a-f]{32}$")
-_CHUNK_STRIDE = FILE_PLAIN_CHUNK + GCM_TAG_LEN
+_CHUNK_STRIDE = LEGACY_PLAIN_CHUNK + GCM_TAG_LEN
 PBKDF2_ITERS = 600_000
 SALT_LEN = 16
 KEY_LEN = 32

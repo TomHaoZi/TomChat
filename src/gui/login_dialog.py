@@ -35,7 +35,7 @@ class _Logo(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#3390EC"))
+        painter.setBrush(QColor("#07C160"))
         painter.drawEllipse(0, 0, 72, 72)
         paint_icon(painter, "send", QRectF(22, 22, 28, 28), "#FFFFFF", self.devicePixelRatioF())
 
@@ -48,7 +48,7 @@ class LoginDialog(QDialog):
         self.setWindowTitle(PROJECT_NAME)
         self.setMinimumSize(420, 560)
         self.resize(480, 640)
-        self.setStyleSheet(stylesheet("telegram"))
+        self.setStyleSheet(stylesheet("wechat"))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -135,7 +135,7 @@ class LoginDialog(QDialog):
     def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#17212B"))
+        painter.fillRect(self.rect(), QColor("#F5F5F5"))
         painter.end()
 
     def _submit(self) -> None:

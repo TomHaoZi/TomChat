@@ -91,7 +91,7 @@ def run(argv: list[str] | None = None) -> int:
     font.setPixelSize(15)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(font)
-    app.setStyleSheet(stylesheet("telegram"))
+    app.setStyleSheet(stylesheet("wechat"))
     controller = AppController(app, _geometry(args.geometry) if args.geometry else None)
     app._chat_controller = controller  # type: ignore[attr-defined]
     if args.user and args.password:

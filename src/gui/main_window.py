@@ -78,6 +78,7 @@ from src.gui.widgets import (
     IconButton,
     InputShell,
     MenuRow,
+    NavButton,
     MessageBubble,
     NewMessageButton,
     SendButton,
@@ -311,9 +312,9 @@ class MainWindow(QMainWindow):
         self.snapshot_data = initial
         self.unread: dict[str, int] = dict(initial.get("unread", {}))
         self.bubbles: dict[str, MessageBubble] = {}
-        self.theme = str(initial.get("theme", "telegram"))
+        self.theme = str(initial.get("theme", "wechat"))
         if self.theme not in PALETTES:
-            self.theme = "telegram"
+            self.theme = "wechat"
         self._palette = PALETTES[self.theme]
         self._reduce_motion = bool(initial.get("reduce_motion", False))
         self._connected = bool(initial.get("connected", False))
@@ -383,6 +384,36 @@ class MainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(1)
+        self.nav = QWidget()
+        self.nav.setObjectName("nav")
+        self.nav.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.nav.setFixedWidth(54)
+        nav_layout = QVBoxLayout(self.nav)
+        nav_layout.setContentsMargins(0, 18, 0, 12)
+        nav_layout.setSpacing(8)
+        self.self_avatar = AvatarWidget(36)
+        self.self_avatar.set_person(self.username, online=True)
+        nav_layout.addWidget(self.self_avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
+        nav_layout.addSpacing(10)
+        self.nav_chat = NavButton("chat")
+        self.nav_contacts = NavButton("contacts")
+        self.nav_moments = NavButton("moments")
+        self.nav_box = NavButton("box")
+        self.nav_settings = NavButton("settings")
+        for button, tip, page in (
+            (self.nav_chat, "聊天", 0),
+            (self.nav_contacts, "联系人", 1),
+            (self.nav_moments, "朋友圈", 2),
+            (self.nav_box, "文件", 3),
+        ):
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _checked=False, index=page: self._show_page(index))
+            nav_layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignHCenter)
+        nav_layout.addStretch(1)
+        self.nav_settings.setToolTip("设置")
+        self.nav_settings.clicked.connect(lambda: self._show_page(4))
+        nav_layout.addWidget(self.nav_settings, alignment=Qt.AlignmentFlag.AlignHCenter)
+        body.addWidget(self.nav)
         body.addWidget(self.splitter, 1)
 
         self.sidebar = QWidget()
@@ -400,6 +431,7 @@ class MainWindow(QMainWindow):
         self.menu_button = IconButton("menu", 40, 20)
         self.menu_button.setToolTip("菜单")
         self.menu_button.clicked.connect(self._toggle_menu)
+        self.menu_button.hide()
         self.side_back = IconButton("back", 40, 18)
         self.side_back.setToolTip("返回")
         self.side_back.clicked.connect(lambda: self._show_page(0))
@@ -735,8 +767,9 @@ class MainWindow(QMainWindow):
         profile = QHBoxLayout()
         profile.setContentsMargins(16, 8, 16, 14)
         profile.setSpacing(12)
-        self.self_avatar = AvatarWidget(54)
-        self.self_avatar.set_person(self.username, online=True)
+        menu_avatar = AvatarWidget(54)
+        menu_avatar.set_person(self.username, online=True)
+        self.menu_avatar = menu_avatar
         text = QVBoxLayout()
         text.setSpacing(0)
         self.menu_name = QLabel(self.username)
@@ -745,27 +778,13 @@ class MainWindow(QMainWindow):
         self.menu_handle.setObjectName("caption")
         text.addWidget(self.menu_name)
         text.addWidget(self.menu_handle)
-        profile.addWidget(self.self_avatar)
+        profile.addWidget(self.menu_avatar)
         profile.addLayout(text, 1)
         layout.addLayout(profile)
         hair = QFrame()
         hair.setObjectName("hair")
         layout.addWidget(hair)
         layout.addSpacing(6)
-        rows = (
-            ("chat", "聊天", 0),
-            ("contacts", "联系人", 1),
-            ("moments", "朋友圈", 2),
-            ("box", "文件", 3),
-            ("settings", "设置", 4),
-        )
-        built: list[MenuRow] = []
-        for icon, label, index in rows:
-            row = MenuRow(icon, label)
-            row.clicked.connect(lambda _checked=False, page=index: self._show_page(page))
-            layout.addWidget(row)
-            built.append(row)
-        self.nav_chat, self.nav_contacts, self.nav_moments, self.nav_box, self.nav_settings = built
         layout.addStretch(1)
         return panel
 
@@ -876,7 +895,7 @@ class MainWindow(QMainWindow):
 
     def apply_theme(self, theme: str, *, persist: bool = True, animate: bool = True) -> None:
         if theme not in PALETTES:
-            theme = "telegram"
+            theme = "wechat"
         self.theme = theme
         target = PALETTES[theme]
         if persist:
@@ -922,12 +941,18 @@ class MainWindow(QMainWindow):
             self.call_overlay.apply_palette(palette)
         self.motion_switch.apply_palette(palette)
         gui_widgets.AVATAR_RING = palette.bg_side
+        square = palette.name == "wechat"
+        self.self_avatar.square = square
+        self.menu_avatar.square = square
+        self.header_avatar.square = square
         self.self_avatar.online_color = palette.online
         self.header_avatar.online_color = palette.online
         self.self_avatar.ring = palette.bg_nav
         self.header_avatar.ring = palette.bg_header
         self.self_avatar.update()
+        self.menu_avatar.update()
         self.header_avatar.update()
+        self._sync_typing_visibility()
         self.typing_dots.set_color(palette.text_secondary)
         muted = palette.text_secondary
         hover = palette.bg_hover
@@ -944,6 +969,8 @@ class MainWindow(QMainWindow):
         ):
             button.apply_colors(muted, hover)
         self.file_preview.apply_palette(palette)
+        rail_muted = "#B5B5B5" if palette.name == "wechat" else muted
+        rail_hover = "#3A3A3A" if palette.name == "wechat" else hover
         for nav, active in (
             (self.nav_chat, self.page_chat.isVisible()),
             (self.nav_contacts, self.page_contacts.isVisible()),
@@ -951,7 +978,7 @@ class MainWindow(QMainWindow):
             (self.nav_box, self.page_box.isVisible()),
             (self.nav_settings, self.page_settings.isVisible()),
         ):
-            nav.apply_nav(palette.accent, palette.text, muted, hover, palette.unread)
+            nav.apply_nav(palette.accent, palette.text, rail_muted, rail_hover, palette.unread)
             nav.set_active(active)
         self.profile_settings.apply_palette(palette.accent, palette.accent_text)
         for name, button in self.theme_buttons.items():
@@ -982,7 +1009,7 @@ class MainWindow(QMainWindow):
             self.main_stack.setCurrentWidget(self.chat)
         on_chats = index == 0
         on_contacts = index == 1
-        self.menu_button.setVisible(on_chats)
+        self.menu_button.hide()
         self.side_back.setVisible(not on_chats)
         self.side_title.setVisible(not on_chats and not on_contacts)
         self.compose_button.setVisible(index in (0, 1))
@@ -1759,7 +1786,8 @@ class MainWindow(QMainWindow):
             self.messages.set_messages(items)
 
     def _sync_typing_visibility(self) -> None:
-        self.chat_subtitle.setVisible(not self._typing)
+        wechat_dm = self._palette.name == "wechat" and str(self.current_conv or "").startswith("dm:")
+        self.chat_subtitle.setVisible(not self._typing and not wechat_dm)
         self.typing_dots.setVisible(self._typing)
         self.typing_label.setVisible(self._typing)
 
@@ -2867,9 +2895,11 @@ class MainWindow(QMainWindow):
         show_chat = bool(self.current_conv) and self._pane == "chat"
         self.back_button.setVisible(compact and show_chat)
         if compact:
+            self.nav.setVisible(not show_chat)
             self.sidebar.setVisible(not show_chat)
             self.main_stack.setVisible(show_chat)
         else:
+            self.nav.setVisible(True)
             self.sidebar.setVisible(True)
             self.main_stack.setVisible(True)
             self.back_button.setVisible(False)

@@ -43,8 +43,8 @@ from src.call import (
     unpack_call_frame,
 )
 from src.attachments import (
-    FILE_PLAIN_CHUNK,
     MAX_FILE_BYTES,
+    plain_chunk_size,
     AttachmentError,
     attachment_root,
     attachment_view,
@@ -2030,7 +2030,7 @@ class ChatEngine:
 
         def write_piece(index: int, ciphertext: bytes) -> int:
             piece = decrypt_chunk(meta, index, ciphertext)
-            os.pwrite(out, piece, index * FILE_PLAIN_CHUNK)
+            os.pwrite(out, piece, index * plain_chunk_size(meta.size, meta.chunks))
             return len(piece)
 
         async def one(index: int) -> None:

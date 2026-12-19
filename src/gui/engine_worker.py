@@ -174,7 +174,7 @@ class EngineWorker(QThread):
             "fingerprints": fingerprints,
             "recent": recent,
             "unread": engine.store.load_unread(),
-            "theme": engine.store.load_ui_value("theme", "telegram"),
+            "theme": engine.store.load_ui_value("theme", "wechat"),
             "reduce_motion": engine.store.load_ui_value("reduce_motion", "0") == "1",
             "current_conv": engine.store.load_ui_value("current_conv"),
             "pins": engine.store.load_ui_value("pins", ""),

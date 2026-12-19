@@ -15,7 +15,7 @@ from typing import Any
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from src.attachments import AttachmentError, cipher_len, expected_chunks
+from src.attachments import AttachmentError, chunks_allowed, cipher_len
 from src.groups import (
     verify_group_state_sig,
     verify_state_transition,
@@ -1031,11 +1031,11 @@ class ChatServer:
             await ws.send(dumps(error_msg("文件大小无效")))
             return
         try:
-            expect = expected_chunks(size)
+            allowed = chunks_allowed(size, chunks)
         except AttachmentError as exc:
             await ws.send(dumps(error_msg(exc.message)))
             return
-        if chunks != expect:
+        if not allowed:
             await ws.send(dumps(error_msg("分片数量不对")))
             return
         recipients = msg.get("recipients")

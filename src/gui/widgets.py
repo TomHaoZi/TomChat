@@ -126,6 +126,7 @@ def paint_avatar(
     pixel: int = 15,
     avatar: str = "",
     ring: str = "",
+    square: bool = False,
 ) -> None:
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -133,17 +134,18 @@ def paint_avatar(
     colors = preset_colors(avatar)
     start, _end = colors or avatar_colors("group:" + name if group else name)
     painter.setPen(Qt.PenStyle.NoPen)
+    radius = 4.0 if square else rect.width() / 2
     if photo is not None:
         painter.setBrush(QColor("#D0D5DD"))
-        painter.drawEllipse(rect)
+        painter.drawRoundedRect(rect, radius, radius)
         clip = QPainterPath()
-        clip.addEllipse(rect)
+        clip.addRoundedRect(rect, radius, radius)
         painter.setClipPath(clip)
         painter.drawImage(rect, photo)
         painter.setClipping(False)
     else:
         painter.setBrush(start)
-        painter.drawEllipse(rect)
+        painter.drawRoundedRect(rect, radius, radius)
         painter.setPen(QColor("#FFFFFF"))
         font = ui_font(max(12, int(pixel)), QFont.Weight.DemiBold)
         painter.setFont(font)
@@ -170,6 +172,7 @@ class AvatarWidget(QWidget):
         self.avatar = ""
         self.online_color = "#31D158"
         self.ring = ""
+        self.square = False
 
     def set_person(
         self,
@@ -197,6 +200,7 @@ class AvatarWidget(QWidget):
             pixel=max(13, int(self.width() * 0.38)),
             avatar=self.avatar,
             ring=self.ring,
+            square=self.square,
         )
 
 
@@ -424,6 +428,7 @@ class SendButton(QAbstractButton):
         self._track = "#314558"
         self._danger = "#FF5A5F"
         self._recording = False
+        self._wechat = False
         self._morph_anim = QVariantAnimation(self)
         self._morph_anim.setDuration(180)
         self._morph_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -458,6 +463,8 @@ class SendButton(QAbstractButton):
         self._muted = palette.text_tertiary
         self._track = palette.border
         self._danger = palette.danger
+        self._wechat = palette.name == "wechat"
+        self.setFixedSize(64, 32) if self._wechat else self.setFixedSize(40, 40)
         self.update()
 
     def set_recording(self, recording: bool) -> None:
@@ -522,6 +529,28 @@ class SendButton(QAbstractButton):
         painter.translate(-self.width() / 2, -self.height() / 2)
         rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
         painter.setPen(Qt.PenStyle.NoPen)
+        dpr = self.devicePixelRatioF()
+        if self._wechat:
+            if self._recording:
+                painter.setBrush(QColor(self._danger))
+                painter.drawRoundedRect(rect, 4, 4)
+                painter.setPen(QColor("#FFFFFF"))
+                painter.setFont(ui_font(13, QFont.Weight.DemiBold))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "松开")
+                return
+            if self._morph >= 0.5:
+                accent = QColor(self._accent)
+                if self._hover > 0:
+                    accent = QColor(self._accent).lighter(100 + int(self._hover * 8))
+                painter.setBrush(accent)
+                painter.drawRoundedRect(rect, 4, 4)
+                painter.setPen(QColor(self._accent_text))
+                painter.setFont(ui_font(13))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "发送")
+                return
+            icon_rect = QRectF((self.width() - 20) / 2, (self.height() - 20) / 2, 20, 20)
+            paint_icon(painter, "mic", icon_rect, self._muted, dpr)
+            return
         if self._morph < 0.98:
             track = QColor(self._track)
             painter.setBrush(track)
@@ -533,7 +562,6 @@ class SendButton(QAbstractButton):
             accent.setAlphaF(self._morph)
             painter.setBrush(accent)
             painter.drawEllipse(rect)
-        dpr = self.devicePixelRatioF()
         icon_rect = QRectF(10, 10, 20, 20)
         if self._recording:
             painter.setBrush(QColor(self._danger))
@@ -807,6 +835,7 @@ class InputShell(QWidget):
         self._border = "#314558"
         self._accent = "#3390EC"
         self._fill = "#242F3D"
+        self._radius = 21
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(160)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -829,7 +858,8 @@ class InputShell(QWidget):
     def apply_palette(self, palette: Palette) -> None:
         self._border = palette.border
         self._accent = palette.accent
-        self._fill = palette.bg_input
+        self._fill = palette.bg_composer if palette.name == "wechat" else palette.bg_input
+        self._radius = 0 if palette.name == "wechat" else 21
         self.reply.apply_palette(palette)
         self.edit.setStyleSheet(
             "QTextEdit { background: transparent; border: none; color: %s; }" % palette.text
@@ -849,7 +879,7 @@ class InputShell(QWidget):
         rect = QRectF(0, 0, self.width(), self.height())
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(self._fill))
-        painter.drawRoundedRect(rect, 21, 21)
+        painter.drawRoundedRect(rect, self._radius, self._radius)
 
 
 def _mix(start: str, end: str, t: float) -> str:

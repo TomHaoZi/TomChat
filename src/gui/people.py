@@ -196,15 +196,17 @@ class _DirectoryDelegate(QStyledItemDelegate):
             ring = self.palette.bg_selected
         elif hovered:
             ring = self.palette.bg_hover
+        wechat = self.palette.name == "wechat"
         paint_avatar(
             painter,
             avatar,
             item.title,
-            online=item.online and item.kind == "person",
+            online=item.online and item.kind == "person" and not wechat,
             group=item.kind == "group",
             online_color=self.palette.online,
             pixel=16,
             ring=ring,
+            square=wechat,
         )
         left = 68
         right = rect.width() - RAIL_WIDTH - (36 if self.view.multi else 12)

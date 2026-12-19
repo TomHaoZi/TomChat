@@ -77,7 +77,7 @@ def test_tamper_swap_and_digest() -> None:
 
 def test_over_8gib_is_rejected(tmp_path: Path) -> None:
     assert MAX_FILE_BYTES == 8 * 1024 * 1024 * 1024
-    assert FILE_PLAIN_CHUNK == 8 * 1024 * 1024
+    assert FILE_PLAIN_CHUNK == 48 * 1024
     try:
         expected_chunks(MAX_FILE_BYTES + 1)
     except AttachmentError as exc:
@@ -157,5 +157,15 @@ def test_stream_roundtrip_and_blob_frame_fits(tmp_path: Path) -> None:
     assert dest.read_bytes() == plain
     first = (tmp_path / "cipher" / meta.file_id.hex() / "0").read_bytes()
     raw = pack_blob_frame("U", "a" * 32, meta.file_id.hex(), 0, first)
-    assert len(raw) > MAX_WS_MESSAGE
     assert len(raw) <= MAX_BLOB_FRAME
+    assert meta.chunks == expected_chunks(len(plain))
+
+
+def test_legacy_eight_mib_chunks_still_open() -> None:
+    plain = b"L" * (64 * 1024)
+    sealed = seal_bytes(plain, "legacy.bin", "application/octet-stream")
+    assert sealed.meta.chunks == expected_chunks(len(plain))
+    legacy = meta_to_dict(sealed.meta)
+    legacy["chunks"] = 1
+    parsed = meta_from_dict(legacy)
+    assert parsed.chunks == 1

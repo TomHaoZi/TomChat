@@ -126,23 +126,26 @@ class ConversationDelegate(QStyledItemDelegate):
                 painter.setClipRect(rect)
                 painter.fillRect(selection, QColor(self.palette.bg_selected))
                 painter.setClipping(False)
-        text_color = self.palette.text_selected if selected else self.palette.text
-        muted = self.palette.text_selected if selected else self.palette.text_secondary
-        if selected and self.palette.light and self.palette.name == "wechat":
-            muted = "#3F7A34"
-        avatar = QRectF(16, rect.y() + 12, 48, 48)
+        wechat = self.palette.name == "wechat"
+        text_color = self.palette.text if wechat or not selected else self.palette.text_selected
+        muted = self.palette.text_secondary
+        if selected and not wechat:
+            muted = self.palette.text_selected
+        side = 40 if wechat else 48
+        avatar = QRectF(12 if wechat else 16, rect.y() + (14 if wechat else 12), side, side)
         paint_avatar(
             painter,
             avatar,
             item.title,
-            online=item.online and item.kind == "dm",
+            online=item.online and item.kind == "dm" and not wechat,
             group=item.kind == "group",
             online_color=self.palette.online,
-            pixel=18,
+            pixel=16 if wechat else 18,
             avatar=item.avatar,
             ring=self.palette.bg_selected if selected else self.palette.bg_side,
+            square=wechat,
         )
-        left = 76
+        left = 64 if wechat else 76
         right_pad = 16
         clock = item.clock
         clock_w = QFontMetrics(self.font_time).horizontalAdvance(clock) + 4 if clock else 0
@@ -191,12 +194,12 @@ class ConversationDelegate(QStyledItemDelegate):
         if item.unread:
             badge = QRectF(rect.right() - right_pad - badge_w, rect.y() + 38, badge_w, 18)
             painter.setPen(Qt.PenStyle.NoPen)
-            if selected:
+            if selected and not wechat:
                 painter.setBrush(QColor("#FFFFFF"))
             else:
                 painter.setBrush(QColor(self.palette.unread))
             painter.drawRoundedRect(badge, 9, 9)
-            painter.setPen(QColor(self.palette.unread if selected else "#FFFFFF"))
+            painter.setPen(QColor("#FFFFFF" if wechat or not selected else self.palette.unread))
             painter.setFont(self.font_badge)
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()
@@ -381,7 +384,9 @@ class MessageModel(QAbstractListModel):
             self.dataChanged.emit(index, index, [])
 
 
-def _bubble_radii(mine: bool, head: bool, tail: bool) -> tuple[float, float, float, float]:
+def _bubble_radii(mine: bool, head: bool, tail: bool, wechat: bool = False) -> tuple[float, float, float, float]:
+    if wechat:
+        return (4.0, 4.0, 4.0, 4.0)
     big, small = float(RADIUS_BUBBLE), 6.0
     if mine:
         if head and tail:
@@ -474,8 +479,9 @@ class MessageDelegate(QStyledItemDelegate):
         return max(12, min(max_width, rect.width())), max(metrics.lineSpacing(), rect.height())
 
     def _message_layout(self, item: ChatItem, width: int) -> dict:
-        gutter = 52 if (not item.mine or item.show_avatar) else 0
-        if item.mine and not item.show_avatar:
+        show_avatar = item.show_avatar or self.palette.name == "wechat"
+        gutter = 52 if (not item.mine or show_avatar) else 0
+        if item.mine and not show_avatar:
             gutter = 0
         max_bubble = max(120, int(width * 0.65))
         pad_x, pad_y = 12, 8
@@ -508,9 +514,9 @@ class MessageDelegate(QStyledItemDelegate):
         bubble_h = pad_y + reply_h + media_h + text_gap + text_h + progress_h + 2 + meta_h + pad_y
         top = 8 if item.is_head else 2
         name_h = 18 if item.show_name else 0
-        height = top + name_h + max(bubble_h, 36 if item.show_avatar else 0) + 2
+        height = top + name_h + max(bubble_h, 36 if show_avatar else 0) + 2
         if item.mine:
-            bubble_x = width - 16 - bubble_w - (44 if item.show_avatar else 0)
+            bubble_x = width - 16 - bubble_w - (44 if show_avatar else 0)
         else:
             bubble_x = 16 + (44 if True else 0)
             if not item.show_avatar and not item.mine:
@@ -652,7 +658,8 @@ class MessageDelegate(QStyledItemDelegate):
 
     def _paint_message(self, painter: QPainter, item: ChatItem, layout: dict, row: int, option_rect: QRect) -> None:
         bubble = QRectF(layout["bubble"])
-        if item.show_avatar:
+        show_avatar = item.show_avatar or self.palette.name == "wechat"
+        if show_avatar:
             if item.mine:
                 ax = bubble.right() + 8
             else:
@@ -667,6 +674,7 @@ class MessageDelegate(QStyledItemDelegate):
                 online_color=self.palette.online,
                 pixel=14,
                 ring=self.palette.bg_chat,
+                square=self.palette.name == "wechat",
             )
         if item.show_name:
             painter.setFont(self.font_name)
@@ -675,7 +683,7 @@ class MessageDelegate(QStyledItemDelegate):
         fill = self.palette.bubble_out if item.mine else self.palette.bubble_in
         text_color = self.palette.text_out if item.mine else self.palette.text
         meta_color = self.palette.meta_out if item.mine else self.palette.meta_in
-        radii = _bubble_radii(item.mine, item.is_head, item.is_tail)
+        radii = _bubble_radii(item.mine, item.is_head, item.is_tail, self.palette.name == "wechat")
         path = rounded_path(bubble, radii)
         if self.palette.light and not item.mine:
             painter.setPen(QPen(QColor(self.palette.border), 1))
@@ -684,7 +692,7 @@ class MessageDelegate(QStyledItemDelegate):
         else:
             painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(fill))
-        if item.is_tail:
+        if item.is_tail and self.palette.name != "wechat":
             path = path.united(self._tail_path(bubble, item.mine))
         painter.drawPath(path)
         cursor_y = bubble.top() + layout["pad_y"]

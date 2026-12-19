@@ -116,22 +116,22 @@ PALETTES: dict[str, Palette] = {
     "wechat": _p(
         name="wechat",
         light=True,
-        bg="#EDEDED",
-        bg_nav="#F7F7F7",
-        bg_side="#FFFFFF",
-        bg_chat="#EDEDED",
-        bg_header="#EDEDED",
-        bg_composer="#F7F7F7",
-        bg_input="#FFFFFF",
-        bg_hover="#F3F3F3",
-        bg_selected="#95EC69",
+        bg="#F5F5F5",
+        bg_nav="#2E2E2E",
+        bg_side="#F7F7F7",
+        bg_chat="#F5F5F5",
+        bg_header="#F5F5F5",
+        bg_composer="#F5F5F5",
+        bg_input="#EDEDED",
+        bg_hover="#EDEDED",
+        bg_selected="#C6C6C6",
         bg_card="#FFFFFF",
         bg_menu="#FFFFFF",
         bubble_out="#95EC69",
         bubble_in="#FFFFFF",
         text="#111111",
         text_out="#111111",
-        text_selected="#10210F",
+        text_selected="#111111",
         text_secondary="#888888",
         text_tertiary="#B2B2B2",
         meta_out="#3F7A34",
@@ -148,7 +148,7 @@ PALETTES: dict[str, Palette] = {
         danger_bg="#FDECEC",
         danger_text="#A32020",
         unread="#FA5151",
-        border="#E0E0E0",
+        border="#E5E5E5",
         hairline="#E6E6E6",
         system_bg="#DADADA",
         system_text="#888888",
@@ -269,7 +269,7 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     }}
     QWidget#nav {{
         background: {p.bg_nav};
-        border-right: 1px solid {p.hairline};
+        border-right: 1px solid {"#2E2E2E" if p.name == "wechat" else p.hairline};
     }}
     QWidget#sidebar {{
         background: {p.bg_side};
@@ -368,9 +368,10 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     QLineEdit#searchField {{
         background: {p.bg_input};
         border: none;
-        border-radius: 18px;
+        border-radius: {"4px" if p.name == "wechat" else "18px"};
         padding: 7px 14px;
         min-height: 20px;
+        color: {p.text};
     }}
     QLineEdit:focus, QSpinBox:focus, QLineEdit#searchField:focus {{
         border: none;
