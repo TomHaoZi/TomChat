@@ -178,7 +178,19 @@ python3 -m src.gui --user bob --password password123 --host 127.0.0.1 --port 876
 python3 -m src.gui --user carol --password password123 --host 127.0.0.1 --port 8765 --db data/carol.db --geometry 920x880+12+40
 ```
 
-不写 `--db` 时，数据库是 `data/用户名.db`。`--geometry` 是 `宽x高+横坐标+纵坐标`，方便同一块屏幕上并排看。
+不写 `--db` 时，源码运行的数据库是 `data/用户名.db`。登录窗默认连树莓派 `192.168.0.8:8765`；同一局域网不通时，再改走打包时写入的公网穿透地址。`--geometry` 是 `宽x高+横坐标+纵坐标`，方便同一块屏幕上并排看。
+
+macOS 和 Windows 的桌面安装包分别用下面两条命令生成。打出来的应用打开后就是 TomChat，数据写到系统的应用目录，服务器仍然是这台树莓派。
+
+```bash
+bash packaging/build_macos.sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+```
+
+macOS 得到 `dist/release/TomChat-macOS.zip`，解开后打开 `TomChat.app`。Windows 得到 `dist/release/TomChat-Windows.zip`，解开后运行 `TomChat.exe`。
 
 三个窗口都在线之后，在 alice 这边按这个顺序点：
 
@@ -200,7 +212,7 @@ python3 -m src.client --user carol --password password123 --host 127.0.0.1 --por
 
 服务器只转发密文，适合放到一台专用树莓派上。同一局域网优先直连 `ws://树莓派IP:8765`，这条路时延最低。外网客户端走穿透后的 `wss://` 地址。
 
-登录框的服务器栏可以填 `192.168.0.180`、`wss://域名`，或穿透给出的 `https://` 地址。端口 `443` 会自动改成 `wss`。终端也可以写：
+登录框的服务器栏可以填 `192.168.0.8`、`tomchat.local`、`wss://域名`，或穿透给出的 `https://` 地址。端口 `443` 会自动改成 `wss`。局域网地址是固定的，断电再上电后仍用这个地址。终端也可以写：
 
 ```bash
 python3 -m src.client --user alice --password password123 --uri wss://你的穿透域名
@@ -218,9 +230,9 @@ sudo bash scripts/pi/install-tunnel.sh
 
 `cleanup.sh` 会先把旧 ECNUchat 数据备份到 `/var/backups/tomchat-legacy/`，再删除旧服务和目录，并停用旧的 Tailscale 穿透。SSH 与 Wi-Fi 保留。
 
-`install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。可用 `TOMCHAT_ROOT` 和 `TOMCHAT_DATA` 改路径。专用机会限制注册数量和频率，避免公网地址被扫到后把磁盘写满。
+`install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。可用 `TOMCHAT_ROOT` 和 `TOMCHAT_DATA` 改路径。专用机会限制注册数量和频率，避免公网地址被扫到后把磁盘写满。装完会再跑 `harden.sh`：服务开机自启，进程退出后自动拉起，并禁止休眠。局域网地址要固定时，用 `scripts/pi/static-address.sh` 写成静态地址。当前这台派的固定地址是 `192.168.0.8`。
 
-`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。公网地址写在 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。免费隧道域名本身仍可能变化；要固定域名，需要自己的命名隧道。局域网能直连时不要走隧道。
+`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。公网地址写在 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。免费隧道域名本身仍可能变化。这台派前面的路由器 WAN 地址是 `192.168.1.3`，出口却是另一层运营商地址，所以不能靠端口映射得到固定公网 IP。局域网能直连时用 `192.168.0.8`，不要走隧道。
 
 Alice 和 Bob 的终端单聊要先通过好友申请。Alice 这边：
 

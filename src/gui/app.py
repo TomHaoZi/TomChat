@@ -11,10 +11,12 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
 from src import PROJECT_NAME
+from src.endpoints import default_host, default_port
 from src.gui.engine_worker import ConnectionConfig, EngineWorker
 from src.gui.login_dialog import LoginDialog
 from src.gui.main_window import MainWindow
 from src.gui.theme import FONT_FAMILIES, stylesheet
+from src.paths import user_db_path
 
 
 class AppController:
@@ -73,8 +75,8 @@ def run(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=PROJECT_NAME)
     parser.add_argument("--user", default="")
     parser.add_argument("--password", default="")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default=default_host())
+    parser.add_argument("--port", type=int, default=default_port())
     parser.add_argument("--uri", default="", help="完整 ws/wss 地址，优先于 --host/--port")
     parser.add_argument("--db", default="")
     parser.add_argument("--geometry", default="")
@@ -99,7 +101,7 @@ def run(argv: list[str] | None = None) -> int:
                 password=args.password,
                 host=(args.uri.strip() or args.host),
                 port=args.port,
-                db_path=args.db or f"data/{args.user.strip()}.db",
+                db_path=args.db or user_db_path(args.user.strip()),
             )
         )
     else:

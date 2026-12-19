@@ -54,6 +54,7 @@ chmod 644 /etc/systemd/system/tomchat.service
 systemctl daemon-reload
 systemctl enable tomchat.service
 systemctl restart tomchat.service
+bash "$SRC_DIR/scripts/pi/harden.sh"
 
 echo "TomChat 已监听 0.0.0.0:8765"
 systemctl --no-pager --full status tomchat.service || true

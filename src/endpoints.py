@@ -1,0 +1,56 @@
+"""桌面客户端默认连树莓派。同一局域网优先直连，失败后再走公网穿透。"""
+
+from __future__ import annotations
+
+import os
+
+from src.paths import resource_path
+from src.transport import websocket_uri
+
+PI_HOST = "192.168.0.8"
+PI_PORT = 8765
+
+
+def bundled_public_uri() -> str:
+    env = os.environ.get("TOMCHAT_PUBLIC_URI", "").strip()
+    if env:
+        return websocket_uri(env)
+    path = resource_path("packaging", "public-uri.txt")
+    if path.is_file():
+        text = path.read_text(encoding="utf-8").strip()
+        if text:
+            return websocket_uri(text)
+    return ""
+
+
+def default_host() -> str:
+    return PI_HOST
+
+
+def default_port() -> int:
+    return PI_PORT
+
+
+def is_pi_target(host: str, port: int = PI_PORT) -> bool:
+    raw = (host or "").strip().lower()
+    if not raw or raw in {PI_HOST, f"{PI_HOST}:{PI_PORT}", "tomchat", "tomchat.local", "raspberrypi", "raspberrypi.local"}:
+        return True
+    public = bundled_public_uri().lower()
+    if public and (raw == public or raw.removeprefix("wss://").removeprefix("https://") in public):
+        return True
+    uri = websocket_uri(host or PI_HOST, port).lower()
+    return uri.startswith(f"ws://{PI_HOST}") or (bool(public) and uri == public)
+
+
+def connection_uris(host: str, port: int = PI_PORT) -> list[str]:
+    """返回按延迟从低到高的候选地址。用户手填的非树莓派地址不改。"""
+    primary = websocket_uri(host or PI_HOST, port)
+    if not is_pi_target(host, port):
+        return [primary]
+    ordered: list[str] = []
+    lan = websocket_uri(PI_HOST, PI_PORT)
+    public = bundled_public_uri()
+    for uri in (lan, public, primary):
+        if uri and uri not in ordered:
+            ordered.append(uri)
+    return ordered

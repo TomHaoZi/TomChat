@@ -2,6 +2,7 @@
 Description=TomChat low-latency E2EE relay
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
