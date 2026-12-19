@@ -16,7 +16,7 @@ macOS 和 Windows 都有安装包，打开就能用，不必先装 Python。
 
 | 系统 | 文件 | 怎么打开 |
 | --- | --- | --- |
-| macOS | `TomChat-macOS.zip` | 解开后打开 `TomChat.app`。第一次若提示无法验证开发者，右键应用再选「打开」。 |
+| macOS | `TomChat-macOS.zip` | 解开后打开 `TomChat.app`。第一次若提示无法验证，到「系统设置 › 隐私与安全性」里选「仍要打开」。 |
 | Windows | `TomChat-Windows.zip` | 解开后运行 `TomChat.exe`。若出现安全提示，选「更多信息」，再选「仍要运行」。 |
 
 完整步骤在 [docs/DOWNLOAD.md](docs/DOWNLOAD.md)。
