@@ -77,7 +77,7 @@ class LoginDialog(QDialog):
         self.password.setPlaceholderText("口令")
         self.password.setFixedHeight(42)
         self.host = QLineEdit("127.0.0.1")
-        self.host.setPlaceholderText("服务器")
+        self.host.setPlaceholderText("IP、域名或 wss://穿透地址")
         self.host.setFixedHeight(42)
         self.port = QSpinBox()
         self.port.setRange(1, 65535)

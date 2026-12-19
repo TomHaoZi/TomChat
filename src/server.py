@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+import time
 from typing import Any
 
 import websockets
@@ -42,6 +43,7 @@ from src.protocol import (
 )
 from src.social_api import handle_social
 from src.store import ServerStore
+from src.transport import serve_kwargs, tune_tcp
 
 # 一次性 KEM 公钥 1184 字节。16 把加签名仍低于单帧 64KB。
 MAX_PQ_OPK_UPLOAD = 16
@@ -80,7 +82,7 @@ def _decode_pq_opks(
 
 # 日志里禁止明文、私钥、SK、RK、CK、MK。聊天内容只允许 base64。
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, os.environ.get("TOMCHAT_LOG", "INFO").upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("e2ee-server")
@@ -93,6 +95,16 @@ UNSOLICITED_TYPES = {
     "group_invite",
     "group_join_ready",
 }
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
 
 
 class RequestSocket:
@@ -145,8 +157,12 @@ class ChatServer:
         self.store = store
         self.online: dict[str, Any] = {}
         self.pending_challenge: dict[int, tuple[str, bytes]] = {}
+        self.max_users = _env_int("TOMCHAT_MAX_USERS", 0)
+        self.register_per_hour = _env_int("TOMCHAT_REGISTER_PER_HOUR", 0)
+        self._register_hits: dict[str, list[float]] = {}
 
     async def handler(self, ws: Any) -> None:
+        tune_tcp(ws)
         socket = RequestSocket(ws)
         username: str | None = None
         try:
@@ -267,11 +283,40 @@ class ChatServer:
             await ws.send(dumps(error_msg(f"未知类型 {typ}")))
         return username
 
+    def _allow_register(self, ws: Any) -> bool:
+        if self.register_per_hour <= 0:
+            return True
+        peer = getattr(ws, "remote_address", None)
+        ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        now = time.monotonic()
+        window = 3600.0
+        hits = [stamp for stamp in self._register_hits.get(ip, []) if now - stamp < window]
+        if len(hits) >= self.register_per_hour:
+            self._register_hits[ip] = hits
+            return False
+        hits.append(now)
+        self._register_hits[ip] = hits
+        if len(self._register_hits) > 4096:
+            stale = [
+                key
+                for key, stamps in self._register_hits.items()
+                if not stamps or now - stamps[-1] >= window
+            ]
+            for key in stale:
+                self._register_hits.pop(key, None)
+        return True
+
     async def on_register(self, ws: Any, msg: dict[str, Any]) -> str | None:
         username = msg.get("username", "")
         validate_username(username)
         if self.store.user_exists(username):
             await ws.send(dumps(error_msg("用户名已存在")))
+            return None
+        if self.max_users > 0 and self.store.user_count() >= self.max_users:
+            await ws.send(dumps(error_msg("服务器注册名额已满")))
+            return None
+        if not self._allow_register(ws):
+            await ws.send(dumps(error_msg("注册过于频繁，请稍后再试")))
             return None
         ik_sign_pub = b64d(msg["ik_sign_pub"])
         ik_dh_pub = b64d(msg["ik_dh_pub"])
@@ -392,15 +437,15 @@ class ChatServer:
     async def _broadcast_presence(self) -> None:
         hidden = self.store.hidden_online_users()
         visible = sorted(name for name in self.online if name not in hidden)
+        sends = []
         for username, sock in list(self.online.items()):
             online = visible
             if username in hidden:
                 online = sorted(set(visible) | {username})
             raw = dumps({"type": "presence", "online": online})
-            try:
-                await sock.send(raw)
-            except Exception:
-                pass
+            sends.append(sock.send(raw))
+        if sends:
+            await asyncio.gather(*sends, return_exceptions=True)
         log.info("presence count=%s", len(self.online))
 
     async def _push_offline(self, ws: Any, username: str) -> None:
@@ -588,7 +633,7 @@ class ChatServer:
         if not self.store.are_friends(username, recipient):
             await ws.send(dumps(error_msg("需要对方同意好友申请后才能发消息")))
             return
-        log.info("call %s -> %s bytes=%s", username, recipient, len(raw))
+        log.debug("call %s -> %s bytes=%s", username, recipient, len(raw))
         peer = self.online.get(recipient)
         if peer is None:
             log.info("call_drop %s -> %s offline", username, recipient)
@@ -1167,17 +1212,15 @@ async def run_server(host: str, port: int, db_path: str) -> None:
     store = ServerStore(db_path)
     server = ChatServer(store)
     log.info("%s 监听 %s:%s db=%s", PROJECT_NAME, host, port, db_path)
-    async with websockets.serve(
-        server.handler, host, port, max_size=MAX_BLOB_FRAME, compression=None
-    ):
+    async with websockets.serve(server.handler, host, port, **serve_kwargs()):
         await asyncio.Future()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=PROJECT_NAME)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--db", default="data/server.db")
+    parser.add_argument("--host", default=os.environ.get("TOMCHAT_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("TOMCHAT_PORT", "8765")))
+    parser.add_argument("--db", default=os.environ.get("TOMCHAT_DB", "data/server.db"))
     args = parser.parse_args()
     try:
         asyncio.run(run_server(args.host, args.port, args.db))

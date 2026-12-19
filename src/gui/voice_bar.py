@@ -29,7 +29,7 @@ class VoiceCapture(QObject):
     def start(self) -> str | None:
         self.stop()
         try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices
+            from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
         except Exception:
             return "这台电脑还不能录音"
         if not QMediaDevices.audioInputs():
@@ -46,7 +46,7 @@ class VoiceCapture(QObject):
         self.hit_limit = False
         source = QAudioSource(device, fmt)
         io = source.start()
-        if io is None or source.error() != QAudioSource.Error.NoError:
+        if io is None or source.error() != QAudio.Error.NoError:
             source.stop()
             return "麦克风打不开"
         self._source = source

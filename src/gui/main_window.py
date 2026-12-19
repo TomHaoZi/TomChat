@@ -2925,7 +2925,7 @@ class MainWindow(QMainWindow):
         self._stop_voice_playback()
         try:
             from PySide6.QtCore import QBuffer, QIODevice
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+            from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
         except Exception:
             self.show_toast("这台电脑暂时放不了语音", error=True)
             return
@@ -2947,7 +2947,7 @@ class MainWindow(QMainWindow):
             return
         sink = QAudioSink(device, fmt, self)
         sink.start(buffer)
-        if sink.error() != QAudioSink.Error.NoError:
+        if sink.error() != QAudio.Error.NoError:
             sink.stop()
             self.show_toast("语音播放失败", error=True)
             return
@@ -2968,11 +2968,11 @@ class MainWindow(QMainWindow):
             self._play_timer.stop()
             return
         try:
-            from PySide6.QtMultimedia import QAudioSink
+            from PySide6.QtMultimedia import QAudio
 
             state = sink.state()
-            idle = state == QAudioSink.State.IdleState
-            failed = sink.error() != QAudioSink.Error.NoError
+            idle = state == QAudio.State.IdleState
+            failed = sink.error() != QAudio.Error.NoError
             heard = int(sink.processedUSecs())
         except Exception:
             self._stop_voice_playback()

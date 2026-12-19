@@ -13,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from src.attachments import attachment_view, preview_text
 from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, split_dm_conv
 from src.protocol import fingerprint
+from src.transport import websocket_uri
 from src.voice import wav_to_pcm
 
 
@@ -26,7 +27,7 @@ class ConnectionConfig:
 
     @property
     def uri(self) -> str:
-        return f"ws://{self.host}:{self.port}"
+        return websocket_uri(self.host, self.port)
 
 
 class EngineWorker(QThread):
@@ -221,7 +222,8 @@ class EngineWorker(QThread):
             if self._stopping:
                 return
             try:
-                await asyncio.sleep(min(12, 0.5 * (2 ** (attempt - 1))))
+                if attempt > 1:
+                    await asyncio.sleep(min(12, 0.5 * (2 ** (attempt - 2))))
                 await self._open_engine()
                 self.connectionChanged.emit(True, "已重新连接")
                 return

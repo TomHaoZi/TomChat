@@ -1,0 +1,18 @@
+[Unit]
+Description=TomChat localhost.run public tunnel
+After=network-online.target tomchat.service
+Wants=network-online.target
+Requires=tomchat.service
+
+[Service]
+Type=simple
+User=tomchat
+Group=tomchat
+Environment=HOME=/var/lib/tomchat
+Environment=TOMCHAT_PUBLIC_URL_FILE=/var/lib/tomchat/public-url.txt
+ExecStart=/opt/tomchat/scripts/pi/lhr-tunnel.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

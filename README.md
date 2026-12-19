@@ -196,6 +196,32 @@ python3 -m src.client --user carol --password password123 --host 127.0.0.1 --por
 
 第一次启动会在本机生成身份钥匙、签名预密钥和 20 把一次性预密钥。公钥上传，私钥留下。
 
+## 树莓派专用服务器和内网穿透
+
+服务器只转发密文，适合放到一台专用树莓派上。同一局域网优先直连 `ws://树莓派IP:8765`，这条路时延最低。外网客户端走穿透后的 `wss://` 地址。
+
+登录框的服务器栏可以填 `192.168.0.180`、`wss://域名`，或穿透给出的 `https://` 地址。端口 `443` 会自动改成 `wss`。终端也可以写：
+
+```bash
+python3 -m src.client --user alice --password password123 --uri wss://你的穿透域名
+```
+
+传输默认关掉 `permessage-deflate`、Nagle 和系统代理，写缓冲抬到 1MiB，避免 64KB 信封和 40ms 通话帧被小窗口卡住。通话帧不再逐条写 INFO 日志。SQLite 使用 WAL、内存临时表和更大的页缓存；好友关系和“隐藏在线”会缓存在服务器进程里，语音帧转发不再每 40ms 打一次数据库。
+
+在树莓派上，把仓库拷过去之后：
+
+```bash
+sudo bash scripts/pi/cleanup.sh
+sudo bash scripts/pi/install.sh
+sudo bash scripts/pi/install-tunnel.sh
+```
+
+`cleanup.sh` 会先把旧 ECNUchat 数据备份到 `/var/backups/tomchat-legacy/`，再删除旧服务和目录，并停用旧的 Tailscale 穿透。SSH 与 Wi-Fi 保留。
+
+`install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。可用 `TOMCHAT_ROOT` 和 `TOMCHAT_DATA` 改路径。专用机会限制注册数量和频率，避免公网地址被扫到后把磁盘写满。
+
+`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。公网地址写在 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。免费隧道域名本身仍可能变化；要固定域名，需要自己的命名隧道。局域网能直连时不要走隧道。
+
 Alice 和 Bob 的终端单聊要先通过好友申请。Alice 这边：
 
 ```text

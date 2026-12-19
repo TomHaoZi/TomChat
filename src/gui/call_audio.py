@@ -23,7 +23,7 @@ class CallCapture(QObject):
         self.stop()
         self._on_frame = on_frame
         try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices
+            from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
         except Exception:
             return "这台电脑还不能录音"
         if not QMediaDevices.audioInputs():
@@ -37,7 +37,7 @@ class CallCapture(QObject):
             return "麦克风不支持通话所需的格式"
         source = QAudioSource(device, fmt)
         io = source.start()
-        if io is None or source.error() != QAudioSource.Error.NoError:
+        if io is None or source.error() != QAudio.Error.NoError:
             source.stop()
             return "麦克风打不开"
         self._source = source
@@ -95,7 +95,7 @@ class CallPlayback(QObject):
     def start(self) -> str | None:
         self.stop()
         try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+            from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
         except Exception:
             return "没有找到扬声器"
         if not QMediaDevices.audioOutputs():
@@ -109,7 +109,7 @@ class CallPlayback(QObject):
             return "没有找到扬声器"
         sink = QAudioSink(device, fmt, self)
         io = sink.start()
-        if io is None or sink.error() != QAudioSink.Error.NoError:
+        if io is None or sink.error() != QAudio.Error.NoError:
             sink.stop()
             return "没有找到扬声器"
         self._sink = sink
