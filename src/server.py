@@ -42,6 +42,7 @@ from src.protocol import (
 )
 from src.social_api import handle_social
 from src.store import ServerStore
+from src.transport import serve_kwargs, tune_tcp
 
 # 一次性 KEM 公钥 1184 字节。16 把加签名仍低于单帧 64KB。
 MAX_PQ_OPK_UPLOAD = 16
@@ -80,7 +81,7 @@ def _decode_pq_opks(
 
 # 日志里禁止明文、私钥、SK、RK、CK、MK。聊天内容只允许 base64。
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, os.environ.get("TOMCHAT_LOG", "INFO").upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("e2ee-server")
@@ -147,6 +148,7 @@ class ChatServer:
         self.pending_challenge: dict[int, tuple[str, bytes]] = {}
 
     async def handler(self, ws: Any) -> None:
+        tune_tcp(ws)
         socket = RequestSocket(ws)
         username: str | None = None
         try:
@@ -392,15 +394,15 @@ class ChatServer:
     async def _broadcast_presence(self) -> None:
         hidden = self.store.hidden_online_users()
         visible = sorted(name for name in self.online if name not in hidden)
+        sends = []
         for username, sock in list(self.online.items()):
             online = visible
             if username in hidden:
                 online = sorted(set(visible) | {username})
             raw = dumps({"type": "presence", "online": online})
-            try:
-                await sock.send(raw)
-            except Exception:
-                pass
+            sends.append(sock.send(raw))
+        if sends:
+            await asyncio.gather(*sends, return_exceptions=True)
         log.info("presence count=%s", len(self.online))
 
     async def _push_offline(self, ws: Any, username: str) -> None:
@@ -588,7 +590,7 @@ class ChatServer:
         if not self.store.are_friends(username, recipient):
             await ws.send(dumps(error_msg("需要对方同意好友申请后才能发消息")))
             return
-        log.info("call %s -> %s bytes=%s", username, recipient, len(raw))
+        log.debug("call %s -> %s bytes=%s", username, recipient, len(raw))
         peer = self.online.get(recipient)
         if peer is None:
             log.info("call_drop %s -> %s offline", username, recipient)
@@ -1167,17 +1169,15 @@ async def run_server(host: str, port: int, db_path: str) -> None:
     store = ServerStore(db_path)
     server = ChatServer(store)
     log.info("%s 监听 %s:%s db=%s", PROJECT_NAME, host, port, db_path)
-    async with websockets.serve(
-        server.handler, host, port, max_size=MAX_BLOB_FRAME, compression=None
-    ):
+    async with websockets.serve(server.handler, host, port, **serve_kwargs()):
         await asyncio.Future()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=PROJECT_NAME)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--db", default="data/server.db")
+    parser.add_argument("--host", default=os.environ.get("TOMCHAT_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("TOMCHAT_PORT", "8765")))
+    parser.add_argument("--db", default=os.environ.get("TOMCHAT_DB", "data/server.db"))
     args = parser.parse_args()
     try:
         asyncio.run(run_server(args.host, args.port, args.db))

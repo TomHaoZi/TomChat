@@ -124,6 +124,7 @@ from src.protocol import (
     validate_username,
 )
 from src.store import ClientStore
+from src.transport import connect_kwargs, tune_tcp, websocket_uri
 from src.x3dh import (
     X3DHError,
     build_initial_message,
@@ -336,7 +337,8 @@ class ChatEngine:
 
     async def connect(self, uri: str) -> None:
         # 密文压不下去。默认的 permessage-deflate 会把大视频拖慢一个数量级。
-        self.ws = await websockets.connect(uri, max_size=MAX_BLOB_FRAME, compression=None)
+        self.ws = await websockets.connect(uri, **connect_kwargs())
+        tune_tcp(self.ws)
         self.connected = True
         self._tasks.append(asyncio.create_task(self._reader()))
         self._tasks.append(asyncio.create_task(self._processor()))
@@ -3090,7 +3092,7 @@ async def handle_line(engine: ChatEngine, line: str) -> CommandResult:
 
 async def async_main(args: argparse.Namespace) -> None:
     engine = ChatEngine.open(args.user, args.password, args.db)
-    uri = f"ws://{args.host}:{args.port}"
+    uri = args.uri.strip() if args.uri else websocket_uri(args.host, args.port)
     await engine.connect(uri)
     await command_loop(engine)
 
@@ -3101,6 +3103,7 @@ def main() -> None:
     parser.add_argument("--password", required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--uri", default="", help="完整 ws/wss 地址，优先于 --host/--port")
     parser.add_argument("--db", default=None)
     args = parser.parse_args()
     if args.db is None:

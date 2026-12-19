@@ -75,6 +75,7 @@ def run(argv: list[str] | None = None) -> int:
     parser.add_argument("--password", default="")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--uri", default="", help="完整 ws/wss 地址，优先于 --host/--port")
     parser.add_argument("--db", default="")
     parser.add_argument("--geometry", default="")
     args, unknown = parser.parse_known_args(raw[1:])
@@ -96,7 +97,7 @@ def run(argv: list[str] | None = None) -> int:
             ConnectionConfig(
                 username=args.user.strip(),
                 password=args.password,
-                host=args.host,
+                host=(args.uri.strip() or args.host),
                 port=args.port,
                 db_path=args.db or f"data/{args.user.strip()}.db",
             )

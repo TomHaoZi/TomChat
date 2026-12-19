@@ -1,0 +1,17 @@
+[Unit]
+Description=TomChat Cloudflare quick tunnel
+After=network-online.target tomchat.service
+Wants=network-online.target
+Requires=tomchat.service
+
+[Service]
+Type=simple
+User=tomchat
+Group=tomchat
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8765
+Restart=always
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

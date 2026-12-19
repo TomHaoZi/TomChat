@@ -1,0 +1,23 @@
+[Unit]
+Description=TomChat low-latency E2EE relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tomchat
+Group=tomchat
+WorkingDirectory=/opt/tomchat
+Environment=TOMCHAT_HOST=0.0.0.0
+Environment=TOMCHAT_PORT=8765
+Environment=TOMCHAT_DB=/var/lib/tomchat/server.db
+Environment=TOMCHAT_LOG=WARNING
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/tomchat/.venv/bin/python -m src.server --host 0.0.0.0 --port 8765 --db /var/lib/tomchat/server.db
+Restart=always
+RestartSec=1
+LimitNOFILE=65535
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

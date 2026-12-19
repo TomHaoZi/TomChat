@@ -28,6 +28,16 @@ KEY_LEN = 32
 NONCE_LEN = 12
 
 
+def _tune_sqlite(conn: sqlite3.Connection, cache_kib: int = 8192) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA busy_timeout=3000")
+    conn.execute(f"PRAGMA cache_size=-{int(cache_kib)}")
+    conn.execute("PRAGMA mmap_size=134217728")
+    conn.execute("PRAGMA wal_autocheckpoint=1000")
+
+
 def derive_vault_key(password: str, salt: bytes) -> bytes:
     return PBKDF2HMAC(
         algorithm=hashes.SHA256(),
@@ -164,8 +174,7 @@ class ClientStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._key: bytes | None = None
         self.conn = sqlite3.connect(self.path)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
+        _tune_sqlite(self.conn)
         self._init()
 
     def _init(self) -> None:
@@ -773,9 +782,9 @@ class ServerStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA cache_size=-65536")
+        _tune_sqlite(self.conn, cache_kib=65536)
+        self._friend_cache: dict[tuple[str, str], bool] = {}
+        self._hidden_online: set[str] | None = None
         self._init()
 
     def _init(self) -> None:
@@ -811,6 +820,8 @@ class ServerStore:
                 payload TEXT NOT NULL,
                 created REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_offline_recipient_id
+                ON offline_queue(recipient, id);
             CREATE TABLE IF NOT EXISTS groups (
                 name TEXT PRIMARY KEY
             );
@@ -1529,13 +1540,17 @@ class ServerStore:
             ),
         )
         self.conn.commit()
+        self._hidden_online = None
         return self.get_privacy(username)
 
     def hidden_online_users(self) -> set[str]:
+        if self._hidden_online is not None:
+            return set(self._hidden_online)
         rows = self.conn.execute(
             "SELECT username FROM privacy WHERE show_online=0"
         ).fetchall()
-        return {row[0] for row in rows}
+        self._hidden_online = {row[0] for row in rows}
+        return set(self._hidden_online)
 
     def relation(self, left: str, right: str) -> dict[str, Any] | None:
         from src.social import pair_key
@@ -1580,6 +1595,7 @@ class ServerStore:
             (user_lo, user_hi, status, requested_by, greeting, time.time()),
         )
         self.conn.commit()
+        self._friend_cache.pop((user_lo, user_hi), None)
 
     def delete_relation(self, left: str, right: str) -> None:
         from src.social import pair_key
@@ -1590,6 +1606,7 @@ class ServerStore:
             (user_lo, user_hi),
         )
         self.conn.commit()
+        self._friend_cache.pop((user_lo, user_hi), None)
 
     def relations_of(self, username: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -1615,8 +1632,16 @@ class ServerStore:
     def are_friends(self, left: str, right: str) -> bool:
         if left == right:
             return False
+        from src.social import pair_key
+
+        key = pair_key(left, right)
+        cached = self._friend_cache.get(key)
+        if cached is not None:
+            return cached
         rel = self.relation(left, right)
-        return rel is not None and rel["status"] == "accepted"
+        friends = rel is not None and rel["status"] == "accepted"
+        self._friend_cache[key] = friends
+        return friends
 
     def friend_names(self, username: str) -> list[str]:
         return sorted(
