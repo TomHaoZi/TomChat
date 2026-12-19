@@ -16,13 +16,13 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from src.attachments import GCM_TAG_LEN, LEGACY_PLAIN_CHUNK, cipher_len
+from src.attachments import GCM_TAG_LEN, LEGACY_PLAIN_CHUNK, cipher_len, plain_chunk_size
 from src.double_ratchet import RatchetState
 from src.prekeys import IdentityKeys, OneTimePrekey, PqOneTimePrekey, SignedPrekey
 from src.protocol import b64d, b64e, decode_group_state, encode_group_state
 
 _BLOB_ID = re.compile(r"^[0-9a-f]{32}$")
-_CHUNK_STRIDE = LEGACY_PLAIN_CHUNK + GCM_TAG_LEN
+_LEGACY_CHUNK_STRIDE = LEGACY_PLAIN_CHUNK + GCM_TAG_LEN
 PBKDF2_ITERS = 600_000
 SALT_LEN = 16
 KEY_LEN = 32
@@ -1344,14 +1344,40 @@ class ServerStore:
             raise ValueError("文件编号无效")
         return self.path.parent / f"{self.path.stem}.blobs" / blob_id
 
+    def _blob_stride(self, blob_id: str, size: int, chunks: int) -> int:
+        """新文件按自己的分片长度紧挨着写。已经按 8MiB 空位写下的文件继续按原位置读。"""
+        try:
+            counted = plain_chunk_size(size, chunks) + GCM_TAG_LEN
+        except Exception:
+            counted = _LEGACY_CHUNK_STRIDE
+        if counted == _LEGACY_CHUNK_STRIDE:
+            return counted
+        path = self._blob_dir(blob_id) / "data"
+        if not path.is_file():
+            return counted
+        row = self.conn.execute(
+            "SELECT MAX(idx) FROM blob_chunks WHERE blob_id=?",
+            (blob_id,),
+        ).fetchone()
+        highest = None if row is None else row[0]
+        if highest is None or int(highest) < 1:
+            return counted
+        if path.stat().st_size > (int(highest) + 1) * counted:
+            return _LEGACY_CHUNK_STRIDE
+        return counted
+
     def blob_put_chunk(self, blob_id: str, index: int, data: bytes) -> None:
         """密文写到数据库旁边的文件。SQLite 只记序号，避免把大视频塞进 WAL。"""
+        info = self.blob_get(blob_id)
+        if info is None:
+            raise ValueError("文件不存在")
+        stride = self._blob_stride(blob_id, info["size"], info["chunks"])
         directory = self._blob_dir(blob_id)
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / "data"
         fd = os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            written = os.pwrite(fd, data, index * _CHUNK_STRIDE)
+            written = os.pwrite(fd, data, index * stride)
         finally:
             os.close(fd)
         if written != len(data):
@@ -1383,9 +1409,10 @@ class ServerStore:
                 length = 0
             path = self._blob_dir(blob_id) / "data"
             if length and path.is_file():
+                stride = self._blob_stride(blob_id, int(meta[0]), int(meta[1]))
                 fd = os.open(path, os.O_RDONLY)
                 try:
-                    data = os.pread(fd, length, index * _CHUNK_STRIDE)
+                    data = os.pread(fd, length, index * stride)
                 finally:
                     os.close(fd)
                 if len(data) == length:

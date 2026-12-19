@@ -335,8 +335,15 @@ class ChatEngine:
             raise ProtocolError(f"响应类型错误：{result.get('type')}")
         return result
 
+    def _chunk_window(self) -> int:
+        # 免费穿透并发多帧时容易限速断开。公网一次只传一块。
+        if str(getattr(self, "_uri", "")).startswith("wss://"):
+            return 1
+        return CHUNK_WINDOW
+
     async def connect(self, uri: str) -> None:
         # 密文压不下去。默认的 permessage-deflate 会把大视频拖慢一个数量级。
+        self._uri = uri
         self.ws = await websockets.connect(uri, **connect_kwargs())
         tune_tcp(self.ws)
         self.connected = True
@@ -1476,7 +1483,7 @@ class ChatEngine:
         sent = 0
         lock = asyncio.Lock()
         failed: list[BaseException] = []
-        slots = asyncio.Semaphore(CHUNK_WINDOW)
+        slots = asyncio.Semaphore(self._chunk_window())
         hasher = hashlib.sha256()
         fd = os.open(src, os.O_RDONLY)
         in_flight: list[asyncio.Task] = []
@@ -2081,7 +2088,7 @@ class ChatEngine:
                     failed.append(exc)
                     return
 
-        tasks = [asyncio.create_task(worker()) for _ in range(min(CHUNK_WINDOW, count))]
+        tasks = [asyncio.create_task(worker()) for _ in range(min(self._chunk_window(), count))]
         try:
             await asyncio.gather(*tasks)
         except asyncio.CancelledError:

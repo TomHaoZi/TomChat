@@ -319,6 +319,7 @@ class MainWindow(QMainWindow):
         self._reduce_motion = bool(initial.get("reduce_motion", False))
         self._connected = bool(initial.get("connected", False))
         self._pane = "list"
+        self._page = 0
         self._compact = False
         self._in_open = False
         self._search_mode = False
@@ -971,12 +972,13 @@ class MainWindow(QMainWindow):
         self.file_preview.apply_palette(palette)
         rail_muted = "#B5B5B5" if palette.name == "wechat" else muted
         rail_hover = "#3A3A3A" if palette.name == "wechat" else hover
+        page = getattr(self, "_page", 0)
         for nav, active in (
-            (self.nav_chat, self.page_chat.isVisible()),
-            (self.nav_contacts, self.page_contacts.isVisible()),
-            (self.nav_moments, self.page_moments.isVisible()),
-            (self.nav_box, self.page_box.isVisible()),
-            (self.nav_settings, self.page_settings.isVisible()),
+            (self.nav_chat, page == 0),
+            (self.nav_contacts, page == 1),
+            (self.nav_moments, page == 2),
+            (self.nav_box, page == 3),
+            (self.nav_settings, page == 4),
         ):
             nav.apply_nav(palette.accent, palette.text, rail_muted, rail_hover, palette.unread)
             nav.set_active(active)
@@ -998,6 +1000,7 @@ class MainWindow(QMainWindow):
 
     def _show_page(self, index: int) -> None:
         titles = ("聊天", "联系人", "朋友圈", "文件", "设置")
+        self._page = index
         self.side_title.setText(titles[index])
         for i, page in enumerate(self._stack):
             page.setVisible(i == index)
@@ -2909,6 +2912,8 @@ class MainWindow(QMainWindow):
         self._place_overlays()
         self.empty_state.setVisible(self.current_conv is None)
         self.messages.setVisible(self.current_conv is not None)
+        if self._palette:
+            self._set_palette(self._palette)
 
     def _toggle_voice(self, item: ChatItem) -> None:
         attachment = item.attachment if isinstance(item.attachment, dict) else {}

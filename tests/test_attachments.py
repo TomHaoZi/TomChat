@@ -1,11 +1,18 @@
 """分块 AES-256-GCM：对调、篡改、摘要和 8GiB 上限。"""
 
+import base64
+import hashlib
+import os
 from pathlib import Path
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from src.attachments import (
     FILE_PLAIN_CHUNK,
     MAX_FILE_BYTES,
     AttachmentError,
+    chunk_aad,
+    chunk_nonce,
     decrypt_chunk,
     expected_chunks,
     export_cipher_pack,
@@ -20,7 +27,8 @@ from src.attachments import (
     seal_bytes,
     seal_path,
 )
-from src.protocol import MAX_BLOB_FRAME, MAX_WS_MESSAGE, pack_blob_frame
+from src.protocol import MAX_BLOB_FRAME, MAX_WS_MESSAGE, pack_blob_frame, unpack_blob_frame
+from src.store import ServerStore
 
 
 def test_roundtrip_and_history_omits_key() -> None:
@@ -158,14 +166,69 @@ def test_stream_roundtrip_and_blob_frame_fits(tmp_path: Path) -> None:
     first = (tmp_path / "cipher" / meta.file_id.hex() / "0").read_bytes()
     raw = pack_blob_frame("U", "a" * 32, meta.file_id.hex(), 0, first)
     assert len(raw) <= MAX_BLOB_FRAME
+    parsed = unpack_blob_frame(raw)
+    assert parsed is not None
+    kind, request_id, file_id, index, payload = parsed
+    assert (kind, request_id, file_id, index, payload) == ("U", "a" * 32, meta.file_id.hex(), 0, first)
     assert meta.chunks == expected_chunks(len(plain))
 
 
 def test_legacy_eight_mib_chunks_still_open() -> None:
     plain = b"L" * (64 * 1024)
-    sealed = seal_bytes(plain, "legacy.bin", "application/octet-stream")
-    assert sealed.meta.chunks == expected_chunks(len(plain))
-    legacy = meta_to_dict(sealed.meta)
-    legacy["chunks"] = 1
-    parsed = meta_from_dict(legacy)
-    assert parsed.chunks == 1
+    file_id = bytes.fromhex("11" * 16)
+    key = b"k" * 32
+    prefix = b"n" * 8
+    cipher = AESGCM(key).encrypt(chunk_nonce(prefix, 0), plain, chunk_aad(file_id, 0, 1))
+    meta = meta_from_dict(
+        {
+            "id": file_id.hex(),
+            "key": base64.b64encode(key).decode(),
+            "nonce": base64.b64encode(prefix).decode(),
+            "sha256": base64.b64encode(hashlib.sha256(plain).digest()).decode(),
+            "size": len(plain),
+            "chunks": 1,
+            "name": "legacy.bin",
+            "mime": "application/octet-stream",
+        }
+    )
+    assert meta.chunks == 1
+    assert open_bytes(meta, [cipher]) == plain
+
+
+def test_new_chunks_are_stored_densely(tmp_path: Path) -> None:
+    store = ServerStore(tmp_path / "server.db")
+    plain = b"N" * (FILE_PLAIN_CHUNK + 20)
+    sealed = seal_bytes(plain, "dense.bin", "application/octet-stream")
+    blob_id = sealed.meta.file_id.hex()
+    store.blob_begin(blob_id, "alice", sealed.meta.size, sealed.meta.chunks, ["bob"])
+    for index, piece in enumerate(sealed.chunks):
+        store.blob_put_chunk(blob_id, index, piece)
+        assert store.blob_chunk(blob_id, index) == piece
+    data = tmp_path / "server.blobs" / blob_id / "data"
+    assert data.stat().st_size == sum(len(piece) for piece in sealed.chunks)
+    store.close()
+
+
+def test_sparse_new_chunks_written_before_dense_layout_still_read(tmp_path: Path) -> None:
+    store = ServerStore(tmp_path / "server.db")
+    plain = b"S" * (FILE_PLAIN_CHUNK + 20)
+    sealed = seal_bytes(plain, "sparse.bin", "application/octet-stream")
+    blob_id = sealed.meta.file_id.hex()
+    store.blob_begin(blob_id, "alice", sealed.meta.size, sealed.meta.chunks, ["bob"])
+    directory = tmp_path / "server.blobs" / blob_id
+    directory.mkdir(parents=True)
+    stride = 8 * 1024 * 1024 + 16
+    fd = os.open(directory / "data", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        for index, piece in enumerate(sealed.chunks):
+            os.pwrite(fd, piece, index * stride)
+            store.conn.execute(
+                "INSERT INTO blob_chunks(blob_id, idx, data) VALUES(?,?,?)",
+                (blob_id, index, b""),
+            )
+        store.conn.commit()
+    finally:
+        os.close(fd)
+    for index, piece in enumerate(sealed.chunks):
+        assert store.blob_chunk(blob_id, index) == piece
+    store.close()
