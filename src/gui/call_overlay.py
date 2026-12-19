@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import Qt, QRectF, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from src.call import elapsed_seconds, format_call_clock
@@ -119,6 +119,13 @@ class CallOverlay(QWidget):
         self.remote_video.setMinimumHeight(180)
         self.remote_video.hide()
         layout.addWidget(self.remote_video)
+        self.local_video = QLabel(self)
+        self.local_video.setObjectName("callLocalVideo")
+        self.local_video.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.local_video.setStyleSheet(
+            "QLabel#callLocalVideo { background:#111111; border:1px solid rgba(255,255,255,80); border-radius:8px; }"
+        )
+        self.local_video.hide()
         self.avatar = AvatarWidget(96, self)
         layout.addWidget(self.avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
         self.name_label = QLabel("")
@@ -205,6 +212,9 @@ class CallOverlay(QWidget):
             self._remote_share = False
             self.remote_video.hide()
             self.remote_video.clear()
+            self.clear_local_video()
+        elif self._media != "video" or self._camera_off or self._sharing:
+            self.clear_local_video()
         self.name_label.setText(title or self._peer)
         self.avatar.set_person(self._peer or title, online=online)
         self.secure_label.setVisible(phase != "idle")
@@ -212,6 +222,7 @@ class CallOverlay(QWidget):
         self.reject_button.setVisible(phase == "incoming")
         self.mute_button.setVisible(phase == "active")
         self.camera_button.setVisible(phase == "active" and self._media == "video" and not self._sharing)
+        self._place_local_video()
         self.share_button.setVisible(phase == "active")
         self.hangup_button.setVisible(phase in {"outgoing", "active"})
         if self._sharing:
@@ -272,6 +283,8 @@ class CallOverlay(QWidget):
 
     def _toggle_camera(self, _checked: bool = False) -> None:
         self._camera_off = not self._camera_off
+        if self._camera_off:
+            self.clear_local_video()
         self._paint_buttons()
         self.cameraClicked.emit()
 
@@ -283,6 +296,7 @@ class CallOverlay(QWidget):
         if self._sharing:
             self.remote_video.hide()
             self.avatar.hide()
+            self.clear_local_video()
         self.camera_button.setVisible(self._phase == "active" and self._media == "video" and not self._sharing)
         self._paint_buttons()
         self._tick()
@@ -298,6 +312,50 @@ class CallOverlay(QWidget):
     @property
     def camera_off(self) -> bool:
         return self._camera_off
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._place_local_video()
+
+    def clear_local_video(self) -> None:
+        self.local_video.hide()
+        self.local_video.clear()
+
+    def show_local_jpeg(self, jpeg: bytes) -> None:
+        if (
+            self._phase != "active"
+            or self._media != "video"
+            or self._camera_off
+            or self._sharing
+        ):
+            return
+        image = QImage.fromData(jpeg, "JPEG")
+        if image.isNull():
+            return
+        # 微信的本地画面是左右镜像，自己看自己时方向和照镜子一样。
+        image = image.flipped(Qt.Orientation.Horizontal)
+        width = min(148, max(96, self.width() // 4))
+        height = width * 4 // 3
+        pix = QPixmap.fromImage(image).scaled(
+            width,
+            height,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.local_video.setFixedSize(width, height)
+        self.local_video.setPixmap(pix)
+        self.local_video.show()
+        self._place_local_video()
+
+    def _place_local_video(self) -> None:
+        if not self.local_video.isVisible():
+            return
+        margin = 16
+        self.local_video.move(
+            max(margin, self.width() - self.local_video.width() - margin),
+            margin + 8,
+        )
+        self.local_video.raise_()
 
     def show_remote_jpeg(self, jpeg: bytes) -> None:
         if self._sharing:
@@ -324,6 +382,8 @@ class CallOverlay(QWidget):
         )
         self.remote_video.show()
         self.avatar.hide()
+        if self.local_video.isVisible():
+            self.local_video.raise_()
         self._tick()
 
     def _tick(self) -> None:

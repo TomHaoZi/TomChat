@@ -563,6 +563,20 @@ class ClientStore:
         )
         self.conn.commit()
 
+    def replace_history_body(self, conv: str, sender: str, old: str, new: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE history SET body=?
+            WHERE id=(
+                SELECT id FROM history
+                WHERE conv=? AND sender=? AND body=?
+                ORDER BY id DESC LIMIT 1
+            )
+            """,
+            (new, conv, sender, old),
+        )
+        self.conn.commit()
+
     def get_history(self, conv: str, limit: int = 80) -> list[tuple[str, str, float]]:
         rows = self.conn.execute(
             "SELECT sender, body, ts FROM history WHERE conv=? ORDER BY id DESC LIMIT ?",

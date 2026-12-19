@@ -3162,6 +3162,7 @@ class MainWindow(QMainWindow):
             return
         if self.call_overlay.camera_off:
             self._call_camera.stop()
+            self.call_overlay.clear_local_video()
             return
         if self._call_phase == "active":
             note = self._call_camera.start(self._on_call_jpeg)
@@ -3204,6 +3205,7 @@ class MainWindow(QMainWindow):
     def _on_call_jpeg(self, jpeg: bytes) -> None:
         if self.call_overlay.camera_off or self._call_phase != "active" or self._call_screen.sharing:
             return
+        self.call_overlay.show_local_jpeg(jpeg)
         push = getattr(self.worker, "push_call_video", None)
         if push is not None:
             push(jpeg)
@@ -3248,6 +3250,7 @@ class MainWindow(QMainWindow):
         self._call_playback.stop()
         self._call_camera.stop()
         self._call_screen.stop()
+        self.call_overlay.clear_local_video()
         self.call_overlay.set_sharing(False)
 
     def _show_call_note(self, conv: str, body: str) -> None:

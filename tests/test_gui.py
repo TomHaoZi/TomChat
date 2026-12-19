@@ -1042,3 +1042,41 @@ def test_voice_call_overlay_answers_and_hangs_up() -> None:
     window.hide()
     qt.processEvents()
 
+
+def test_video_call_shows_local_preview() -> None:
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+
+    qt = app()
+    worker = FakeWorker()
+    window = MainWindow(worker, snapshot())
+    window.resize(960, 720)
+    window.show()
+    window.open_conversation("dm:bob")
+    window.on_call_state(
+        {"phase": "active", "peer": "bob", "role": "caller", "started": time.time(), "media": "video"}
+    )
+    qt.processEvents()
+    assert window.call_overlay.isVisible()
+    assert not window.call_overlay.local_video.isVisible()
+
+    image = QImage(80, 60, QImage.Format.Format_RGB32)
+    image.fill(QColor("#2266AA"))
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert image.save(buffer, "JPEG", 80)
+    window._on_call_jpeg(bytes(buffer.data()))
+    qt.processEvents()
+    assert window.call_overlay.local_video.isVisible()
+    assert window.call_overlay.local_video.pixmap() is not None
+    assert not window.call_overlay.local_video.pixmap().isNull()
+    assert any(command == "push_call_video" for command, _payload in worker.commands)
+
+    window.call_overlay.camera_button.click()
+    qt.processEvents()
+    assert window.call_overlay.camera_off
+    assert not window.call_overlay.local_video.isVisible()
+    window.on_call_state({"phase": "idle"})
+    window.hide()
+    qt.processEvents()
+

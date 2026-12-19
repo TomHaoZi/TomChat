@@ -232,6 +232,7 @@ class ChatEngine:
     _peer_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     _incoming_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _incoming_done: set[str] = field(default_factory=set)
+    _outgoing_files: dict[str, asyncio.Task] = field(default_factory=dict)
     on_file_progress: Any = None
     on_call: Any = None
     on_call_audio: Any = None
@@ -1505,6 +1506,7 @@ class ChatEngine:
         group: str | None = None,
         conv: str | None = None,
         local_id: str | None = None,
+        until_offered: bool = False,
     ) -> str:
         """语音和文字走同一条棘轮。字节先封成密文分片，钥匙留在信封里。"""
         try:
@@ -1525,6 +1527,7 @@ class ChatEngine:
             conv=conv,
             local_id=local_id,
             voice={"ms": length, "peaks": peaks_from_pcm(pcm)},
+            until_offered=until_offered,
         )
 
     async def send_file(
@@ -1540,6 +1543,7 @@ class ChatEngine:
         filename: str | None = None,
         mime: str | None = None,
         voice: dict | None = None,
+        until_offered: bool = False,
     ) -> str:
         """上传一份密文，再给每个收件人发一封带文件钥匙的棘轮信封。"""
         if not isinstance(caption, str) or len(caption) > 2000:
@@ -1612,6 +1616,7 @@ class ChatEngine:
             record["logged"] = True
             self.store.save_file_job(local_id, record)
         offer: DirectFileOffer | None = None
+        handed_off = False
         try:
             peer_online = any(name in self.online_users for name in recipients)
             if not record.get("uploaded") and not peer_online:
@@ -1653,6 +1658,43 @@ class ChatEngine:
                         f"文件仅送达 {delivered}/{len(recipients)} 人，可稍后重试",
                     )
                 raise
+            # 信封先发出去，后面的文字才不会抢在文件前面。字节继续在后台传。
+            if until_offered and not record.get("uploaded"):
+                task = asyncio.create_task(self._finish_outgoing_file(local_id, record, offer))
+                self._tasks.append(task)
+                self._outgoing_files[local_id] = task
+                handed_off = True
+                offer = None
+                return str(record["history"])
+            return await self._finish_outgoing_file(local_id, record, offer, close_offer=False)
+        finally:
+            if offer is not None and not handed_off:
+                await self._close_file_offer(offer)
+
+    def outgoing_file_pending(self, local_id: str) -> bool:
+        return local_id in self._outgoing_files
+
+    async def wait_outgoing_file(self, local_id: str) -> None:
+        task = self._outgoing_files.get(local_id)
+        if task is None:
+            return
+        try:
+            await task
+        finally:
+            if self._outgoing_files.get(local_id) is task:
+                self._outgoing_files.pop(local_id, None)
+
+    async def _finish_outgoing_file(
+        self,
+        local_id: str,
+        record: dict[str, Any],
+        offer: DirectFileOffer | None,
+        *,
+        close_offer: bool = True,
+    ) -> str:
+        recipients = list(record["recipients"])
+        conv_key = str(record["conv"])
+        try:
             if not record.get("uploaded"):
                 direct_done = False
                 if offer is not None:
@@ -1675,16 +1717,19 @@ class ChatEngine:
                 record.pop("direct", None)
                 self.store.save_file_job(local_id, record)
         finally:
-            if offer is not None:
-                try:
-                    await offer.close()
-                finally:
-                    closer = getattr(offer.read_chunk, "close", None)
-                    if closer is not None:
-                        closer()
+            if close_offer and offer is not None:
+                await self._close_file_offer(offer)
         size = max(int(record["meta"]["size"]), 1)
         self._progress(local_id, size, size)
         return str(record["history"])
+
+    async def _close_file_offer(self, offer: DirectFileOffer) -> None:
+        try:
+            await offer.close()
+        finally:
+            closer = getattr(offer.read_chunk, "close", None)
+            if closer is not None:
+                closer()
 
     def _new_file_job(
         self,
@@ -2128,6 +2173,8 @@ class ChatEngine:
                 "voice": extra.get("voice"),
                 "direct": extra.get("direct"),
             }
+            # 先把文件气泡放进收件箱，后面紧跟着的文字才不会显示在文件前面。
+            await self._announce_incoming_file(record)
             task = asyncio.create_task(self._receive_file_task(sender, verified_group, record))
             self._tasks.append(task)
             return
@@ -2167,6 +2214,53 @@ class ChatEngine:
                 self._fail(str(record.get("sender") or ""), record.get("group"), "GCM 失败")
             except Exception:
                 self.last_error = "文件下载将在下次连接重试"
+
+    async def _announce_incoming_file(self, record: dict[str, Any]) -> None:
+        if record.get("announced"):
+            return
+        meta = meta_from_dict(record["meta"])
+        blob_id = meta.file_id.hex()
+        voice = read_voice(record.get("voice"), meta.mime)
+        caption = str(record.get("caption") or "")
+        conv = str(
+            record.get("conv")
+            or (
+                f"group:{record['group']}"
+                if record.get("group")
+                else f"dm:{record['sender']}"
+            )
+        )
+        media = media_kind(meta.mime) in {"image", "video"} or voice is not None
+        view = {
+            "name": meta.name,
+            "mime": meta.mime,
+            "size": meta.size,
+            "sha256": meta.sha256.hex(),
+            "path": "",
+            "id": blob_id if media else "",
+            "media": "voice" if voice is not None else media_kind(meta.mime),
+            "caption": caption,
+            "encrypted": media,
+            "file_id": blob_id if media_kind(meta.mime) == "video" or voice is not None else "",
+            "saved": not media,
+            "can_save": self._media_save_allowed(conv, meta.mime) and voice is None,
+        }
+        if voice is not None:
+            view["duration_ms"] = voice["ms"]
+            view["peaks"] = list(voice["peaks"])
+        record["announced"] = True
+        self.store.save_incoming_file(blob_id, record)
+        await self.inbox.put(
+            Incoming(
+                str(record["sender"]),
+                caption,
+                record.get("group"),
+                "file_progress",
+                local_id=f"in:{blob_id}",
+                attachment=view,
+                conv=conv,
+            )
+        )
 
     async def _receive_file_task(
         self, sender: str, group: str | None, record: dict[str, Any]
@@ -2314,6 +2408,14 @@ class ChatEngine:
             record["logged"] = True
             record["history"] = body
             self.store.save_incoming_file(blob_id, record)
+        elif str(record.get("history") or "") != body:
+            self.store.replace_history_body(
+                conv, str(record["sender"]), str(record.get("history") or ""), body
+            )
+            record["history"] = body
+            self.store.save_incoming_file(blob_id, record)
+        notify = not record.get("delivered")
+        record["delivered"] = True
         self.store.delete_incoming_file(blob_id)
         try:
             await self.request(
@@ -2322,7 +2424,7 @@ class ChatEngine:
             )
         except Exception:
             self.last_error = "文件已收下，服务器清理将在下次重试"
-        if fresh:
+        if notify:
             view = attachment_view(self.store.path, body)
             if isinstance(view, dict):
                 view["can_save"] = self._media_save_allowed(conv, str(view.get("mime") or ""))

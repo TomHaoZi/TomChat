@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from pathlib import Path
@@ -335,3 +336,51 @@ async def _offline_tamper_and_delivery(
     assert not list(root.rglob("flip.bin"))
     await alice.close()
     await bob.close()
+
+
+def test_file_offer_stays_ahead_of_later_text(tmp_path: Path) -> None:
+    asyncio.run(_file_then_text(tmp_path))
+
+
+async def _file_then_text(tmp_path: Path) -> None:
+    store = ServerStore(tmp_path / "server.db")
+    server = ChatServer(store)
+    async with websockets.serve(
+        server.handler, "127.0.0.1", 0, max_size=MAX_BLOB_FRAME, compression=None
+    ) as srv:
+        uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
+        alice = engine(tmp_path, "alice")
+        bob = engine(tmp_path, "bob")
+        await alice.connect(uri)
+        await bob.connect(uri)
+        await make_friends(alice, bob)
+        payload = b"order-marker-" + (b"x" * (256 * 1024))
+        history = await alice.send_file(
+            data=payload,
+            filename="order.bin",
+            mime="application/octet-stream",
+            peer="bob",
+            local_id="order-1",
+            until_offered=True,
+        )
+        assert history
+        await alice.send_text("文件后面的字", peer="bob")
+        seen: list[str] = []
+        deadline = asyncio.get_event_loop().time() + 12
+        while asyncio.get_event_loop().time() < deadline and not (
+            "file" in seen and "text" in seen
+        ):
+            item = await wait_pred(
+                bob,
+                lambda incoming: incoming.kind in {"file", "file_progress", "chat"}
+                or incoming.text == "文件后面的字",
+                timeout=8,
+            )
+            if item.kind in {"file", "file_progress"} and "file" not in seen:
+                seen.append("file")
+            elif item.text == "文件后面的字" and "text" not in seen:
+                seen.append("text")
+        assert seen[:2] == ["file", "text"]
+        await alice.wait_outgoing_file("order-1")
+        await alice.close()
+        await bob.close()

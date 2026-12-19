@@ -350,9 +350,9 @@ class EngineWorker(QThread):
         elif action == "send":
             await self._send(payload)
         elif action == "send_file":
-            self._spawn_send(action, payload, self._send_file)
+            await self._send_file(payload)
         elif action == "send_voice":
-            self._spawn_send(action, payload, self._send_voice)
+            await self._send_voice(payload)
         elif action == "call_invite":
             await engine.call_invite(str(payload["peer"]), video=bool(payload.get("video")))
             self.actionResult.emit(action, True, engine.call_view())
@@ -585,18 +585,6 @@ class EngineWorker(QThread):
         self.messageState.emit(local_id, "accepted", "")
         self.snapshot.emit(self._snapshot())
 
-    def _spawn_send(self, action: str, payload: dict[str, Any], handler) -> None:
-        async def run() -> None:
-            try:
-                await handler(payload)
-            except Exception as exc:
-                local_id = str(payload.get("local_id", ""))
-                if self.engine is not None:
-                    self.engine.store.update_message_status(local_id, "failed")
-                self.messageState.emit(local_id, "failed", str(exc))
-
-        asyncio.create_task(run())
-
     async def _send_file(self, payload: dict[str, Any]) -> None:
         assert self.engine is not None
         engine = self.engine
@@ -619,14 +607,13 @@ class EngineWorker(QThread):
             kwargs["group"] = conv[6:]
         else:
             raise ValueError("会话 ID 无效")
+        kwargs["until_offered"] = True
         history = await engine.send_file(payload.get("path") or None, **kwargs)
-        engine.store.update_message_status(local_id, "accepted")
-        self.messageState.emit(local_id, "accepted", "")
-        view = attachment_view(engine.store.path, history) if isinstance(history, str) else None
-        if isinstance(view, dict):
-            view = self._decorate_attachment(conv, view)
-        self.actionResult.emit("send_file", True, {"local_id": local_id, "attachment": view})
-        self.snapshot.emit(self._snapshot())
+        if engine.outgoing_file_pending(local_id):
+            asyncio.create_task(self._finish_offered_file("send_file", local_id, conv))
+            self.snapshot.emit(self._snapshot())
+            return
+        self._accept_sent_file("send_file", local_id, conv, history)
 
     async def _send_voice(self, payload: dict[str, Any]) -> None:
         assert self.engine is not None
@@ -646,12 +633,36 @@ class EngineWorker(QThread):
             kwargs["group"] = conv[6:]
         else:
             raise ValueError("会话 ID 无效")
+        kwargs["until_offered"] = True
         history = await engine.send_voice(bytes(wav), **kwargs)
+        if engine.outgoing_file_pending(local_id):
+            asyncio.create_task(self._finish_offered_file("send_voice", local_id, conv))
+            self.snapshot.emit(self._snapshot())
+            return
+        self._accept_sent_file("send_voice", local_id, conv, history)
+
+    def _accept_sent_file(self, action: str, local_id: str, conv: str, history: object) -> None:
+        assert self.engine is not None
+        engine = self.engine
         engine.store.update_message_status(local_id, "accepted")
         self.messageState.emit(local_id, "accepted", "")
         view = attachment_view(engine.store.path, history) if isinstance(history, str) else None
         if isinstance(view, dict):
             view = self._decorate_attachment(conv, view)
-        self.actionResult.emit("send_voice", True, {"local_id": local_id, "attachment": view})
+        self.actionResult.emit(action, True, {"local_id": local_id, "attachment": view})
         self.snapshot.emit(self._snapshot())
+
+    async def _finish_offered_file(self, action: str, local_id: str, conv: str) -> None:
+        engine = self.engine
+        if engine is None:
+            return
+        try:
+            await engine.wait_outgoing_file(local_id)
+        except Exception as exc:
+            engine.store.update_message_status(local_id, "failed")
+            self.messageState.emit(local_id, "failed", str(exc))
+            return
+        job = engine.store.load_file_job(local_id)
+        history = str(job.get("history") or "") if isinstance(job, dict) else ""
+        self._accept_sent_file(action, local_id, conv, history)
 
