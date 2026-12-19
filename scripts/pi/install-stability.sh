@@ -13,10 +13,12 @@ DATA="${TOMCHAT_DATA:-/var/lib/tomchat}"
 SRC_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 
 mkdir -p "$DATA" "$ROOT/scripts/pi"
-install -m 755 "$SRC_DIR/scripts/pi/lhr-tunnel.sh" "$ROOT/scripts/pi/lhr-tunnel.sh"
-install -m 755 "$SRC_DIR/scripts/pi/watch-tunnel.sh" "$ROOT/scripts/pi/watch-tunnel.sh"
-install -m 755 "$SRC_DIR/scripts/pi/publish-endpoint.py" "$ROOT/scripts/pi/publish-endpoint.py"
-install -m 755 "$SRC_DIR/scripts/pi/lhr-tunnel.sh" /usr/local/bin/tomchat-lhr.sh
+if [[ "$SRC_DIR" != "$ROOT" ]]; then
+  install -m 755 "$SRC_DIR/scripts/pi/lhr-tunnel.sh" "$ROOT/scripts/pi/lhr-tunnel.sh"
+  install -m 755 "$SRC_DIR/scripts/pi/watch-tunnel.sh" "$ROOT/scripts/pi/watch-tunnel.sh"
+  install -m 755 "$SRC_DIR/scripts/pi/publish-endpoint.py" "$ROOT/scripts/pi/publish-endpoint.py"
+fi
+install -m 755 "$ROOT/scripts/pi/lhr-tunnel.sh" /usr/local/bin/tomchat-lhr.sh
 
 if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
   echo "还没有 $ROOT/.venv，先安装 TomChat 服务。" >&2
