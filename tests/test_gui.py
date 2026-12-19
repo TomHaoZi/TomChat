@@ -90,9 +90,14 @@ def test_login_and_modern_chat_window() -> None:
     assert login.host.text() == "192.168.0.8"
     titles = [label.text() for label in login.findChildren(QLabel) if label.objectName() == "title"]
     assert titles == ["TomChat"]
-    subtitles = [label.text() for label in login.findChildren(QLabel) if "加密聊天室" in label.text()]
-    assert subtitles
-    assert subtitles[0].splitlines()[-1] == "的端到端加密聊天室"
+    subtitles = [label for label in login.findChildren(QLabel) if "加密聊天室" in label.text()]
+    assert len(subtitles) == 1
+    subtitle = subtitles[0]
+    last_line = subtitle.text().splitlines()[-1]
+    assert last_line == "的端到端加密聊天室"
+    assert subtitle.width() > 0 and subtitle.height() > 0
+    assert subtitle.fontMetrics().horizontalAdvance(last_line) <= subtitle.contentsRect().width()
+    assert subtitle.heightForWidth(subtitle.width()) <= subtitle.height()
 
     worker = FakeWorker()
     window = MainWindow(worker, snapshot())
