@@ -67,6 +67,7 @@ def websocket_uri(host: str, port: int = 8765) -> str:
             ".lhr.life",
             ".localhost.run",
             ".serveo.net",
+            ".tunnl.gg",
         )
     )
     if tunnel_host and explicit_port is None and use_port in {80, 443, 8765}:

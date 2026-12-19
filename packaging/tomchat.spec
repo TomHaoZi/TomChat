@@ -9,10 +9,17 @@ ICON_PNG = ROOT / "packaging" / "icon.png"
 ICON_ICNS = ROOT / "packaging" / "TomChat.icns"
 ICON_ICO = ROOT / "packaging" / "TomChat.ico"
 PUBLIC_URI = ROOT / "packaging" / "public-uri.txt"
+DISCOVERY_FILES = (
+    ROOT / "packaging" / "discovery-key.txt",
+    ROOT / "packaging" / "endpoint.txt",
+)
 
 datas = []
 if PUBLIC_URI.is_file():
     datas.append((str(PUBLIC_URI), "packaging"))
+for discovery_file in DISCOVERY_FILES:
+    if discovery_file.is_file():
+        datas.append((str(discovery_file), "packaging"))
 
 icon = None
 if sys.platform == "darwin" and ICON_ICNS.is_file():

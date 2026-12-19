@@ -1,0 +1,8 @@
+[Unit]
+Description=TomChat tunnel watchdog
+After=network-online.target tomchat.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/tomchat/scripts/pi/watch-tunnel.sh

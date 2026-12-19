@@ -17,5 +17,11 @@ ssh -tt \
   url="$(printf '%s\n' "$line" | grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' | tail -n 1 || true)"
   if [[ -n "$url" ]]; then
     printf '%s\n' "$url" > "$OUT"
+    if [[ -d /home/study222 && -w /home/study222 ]]; then
+      printf '%s\n' "$url" > /home/study222/tomchat-public-url.txt || true
+    fi
+    if [[ -x /opt/tomchat/.venv/bin/python && -f /opt/tomchat/scripts/pi/publish-endpoint.py ]]; then
+      /opt/tomchat/.venv/bin/python /opt/tomchat/scripts/pi/publish-endpoint.py >/dev/null || true
+    fi
   fi
 done

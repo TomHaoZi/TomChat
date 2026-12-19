@@ -81,6 +81,9 @@ if unit_installed avahi-daemon.service; then
 fi
 
 systemctl enable ssh.service tomchat.service
+if systemctl list-unit-files --no-legend tomchat-watch.timer 2>/dev/null | grep -q '^tomchat-watch.timer'; then
+  systemctl enable --now tomchat-watch.timer
+fi
 
 systemctl daemon-reload
 systemctl restart tomchat.service

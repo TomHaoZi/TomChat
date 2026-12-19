@@ -12,7 +12,7 @@ from PySide6.QtCore import QThread, Signal
 
 from src.attachments import attachment_view, preview_text
 from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, split_dm_conv
-from src.endpoints import connection_uris, default_host, default_port
+from src.endpoints import default_host, default_port, remember_connected_uri, resolve_connection_uris
 from src.paths import user_db_path
 from src.protocol import fingerprint
 from src.transport import websocket_uri
@@ -98,12 +98,13 @@ class EngineWorker(QThread):
 
     async def _connect_engine(self, engine: ChatEngine, config: ConnectionConfig) -> None:
         last_error: Exception | None = None
-        uris = connection_uris(config.host, config.port)
+        uris = await asyncio.to_thread(resolve_connection_uris, config.host, config.port)
         for index, uri in enumerate(uris):
             try:
                 if index:
-                    self.connectionChanged.emit(False, "局域网不通，改走公网…")
+                    self.connectionChanged.emit(False, "正在改连当前服务器…")
                 await engine.connect(uri)
+                remember_connected_uri(uri)
                 return
             except Exception as exc:
                 last_error = exc

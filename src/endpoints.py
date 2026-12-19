@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import socket
 from urllib.parse import urlparse
 
+from src.discovery import public_websocket_uris, remember_public_url
 from src.paths import resource_path
 from src.transport import uri_host_port, websocket_uri
 
@@ -64,3 +66,33 @@ def connection_uris(host: str, port: int = PI_PORT) -> list[str]:
         if uri and uri not in ordered:
             ordered.append(uri)
     return ordered
+
+
+def lan_reachable(timeout: float = 0.6) -> bool:
+    try:
+        with socket.create_connection((PI_HOST, PI_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_connection_uris(host: str, port: int = PI_PORT) -> list[str]:
+    """登录和重连时重新查找当前公网地址。局域网不通时先走公网。"""
+    primary = websocket_uri(host or PI_HOST, port)
+    if not is_pi_target(host, port):
+        return [primary]
+    lan = websocket_uri(PI_HOST, PI_PORT)
+    public = public_websocket_uris()
+    bundled = bundled_public_uri()
+    ordered: list[str] = []
+    lan_up = lan_reachable()
+    sequence = [lan, *public, bundled, primary] if lan_up else [*public, bundled, lan, primary]
+    for uri in sequence:
+        if uri and uri not in ordered:
+            ordered.append(uri)
+    return ordered
+
+
+def remember_connected_uri(uri: str) -> None:
+    if str(uri).startswith("wss://"):
+        remember_public_url(uri)

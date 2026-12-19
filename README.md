@@ -29,12 +29,12 @@ macOS 和 Windows 都有安装包，打开就能用，不必先装 Python。
 
 | 你在哪里 | 登录框怎么填 |
 | --- | --- |
-| 和树莓派同一个局域网 | 地址 `192.168.0.8`，端口 `8765` |
-| 不在这个局域网 | 把当前穿透地址整段贴进去，例如 `https://……lhr.life` |
+| 和树莓派同一个局域网 | 保持默认地址 `192.168.0.8`，端口 `8765` |
+| 不在这个局域网 | 仍然保持默认地址。客户端会自己查找当前公网地址 |
 
 这台树莓派没有可用的公网 IP，外面进不来，所以用 localhost.run 做免费穿透。树莓派主动连出去，外面的客户端再连这个穿透地址。穿透只转发已经加密的连接。
 
-免费穿透地址会更换。旧地址失效后，要重新读取当前地址。这台派现在把当前地址写在 `/home/study222/tomchat-public-url.txt`。怎样判断地址失效、这次为穿透改了哪些传输，写在 [docs/TUNNEL.md](docs/TUNNEL.md)。
+免费穿透地址仍可能更换。树莓派会把新地址签名后发布出去，Mac 和 Windows 客户端登录时自动取回并核对签名。树莓派断电再上电后，局域网地址仍是 `192.168.0.8`，聊天服务和穿透会自己起来。细节写在 [docs/TUNNEL.md](docs/TUNNEL.md)。
 
 ![不在局域网时改填穿透地址](docs/images/demo-connect.png)
 
@@ -273,7 +273,7 @@ sudo bash scripts/pi/install-tunnel.sh
 
 `install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。可用 `TOMCHAT_ROOT` 和 `TOMCHAT_DATA` 改路径。专用机会限制注册数量和频率，避免公网地址被扫到后把磁盘写满。装完会再跑 `harden.sh`：服务开机自启，进程退出后自动拉起，并禁止休眠。局域网地址要固定时，用 `scripts/pi/static-address.sh` 写成静态地址。当前这台派的固定地址是 `192.168.0.8`。
 
-`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。这台派现在走的是 localhost.run，Cloudflare 隧道没有启用。当前公网地址写在 `/home/study222/tomchat-public-url.txt`。仓库脚本若重新安装服务，会改写到 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。免费隧道域名本身仍可能变化，旧的 `lhr.life` 地址会失效。这台派前面的路由器 WAN 地址是 `192.168.1.3`，出口却是另一层运营商地址，所以不能靠端口映射得到固定公网 IP。局域网能直连时用 `192.168.0.8`，不要走隧道。外面的电脑把当前 `https://……lhr.life` 贴进登录框。更完整的说明在 [docs/TUNNEL.md](docs/TUNNEL.md)。
+`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。这台派现在走的是 localhost.run，Cloudflare 隧道没有启用。`install-stability.sh` 会让穿透掉线后自动重连，并把当前公网地址签名发布出去。免费隧道域名本身仍可能变化，客户端会自己查找新地址。这台派前面的路由器 WAN 地址是 `192.168.1.3`，出口却是另一层运营商地址，所以不能靠端口映射得到固定公网 IP。局域网能直连时用 `192.168.0.8`，不要走隧道。更完整的说明在 [docs/TUNNEL.md](docs/TUNNEL.md)。
 
 Alice 和 Bob 的终端单聊要先通过好友申请。Alice 这边：
 
