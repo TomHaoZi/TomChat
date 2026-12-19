@@ -10,14 +10,14 @@ TomChat 是可以在 macOS 和 Windows 上直接下载使用的加密聊天软�
 
 ## 下载
 
-macOS 和 Windows 都有安装包，打开就能用，不必先装 Python。
+macOS 和 Windows 都有安装包。下载后直接打开就能用，不必下载代码，也不必先装 Python。
 
 **[下载 TomChat](https://github.com/TomHaoZi/TomChat/releases/tag/desktop)**
 
 | 系统 | 文件 | 怎么打开 |
 | --- | --- | --- |
 | macOS | `TomChat-macOS.zip` | 解开后打开 `TomChat.app`。第一次若提示无法验证，到「系统设置 › 隐私与安全性」里选「仍要打开」。 |
-| Windows | `TomChat-Windows.zip` | 解开后运行 `TomChat.exe`。若出现安全提示，选「更多信息」，再选「仍要运行」。 |
+| Windows | `TomChat-Setup.exe` | 双击安装，装好后直接打开。若出现安全提示，选「更多信息」，再选「仍要运行」。 |
 
 完整步骤在 [docs/DOWNLOAD.md](docs/DOWNLOAD.md)。
 
@@ -231,7 +231,7 @@ bash packaging/build_macos.sh
 powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 ```
 
-macOS 得到 `dist/release/TomChat-macOS.zip`，解开后打开 `TomChat.app`。Windows 得到 `dist/release/TomChat-Windows.zip`，解开后运行 `TomChat.exe`。
+macOS 得到 `dist/release/TomChat-macOS.zip`，解开后打开 `TomChat.app`。Windows 得到 `dist/release/TomChat-Setup.exe`，双击安装后直接打开。免安装压缩包是 `TomChat-Windows.zip`。
 
 三个窗口都在线之后，在 alice 这边按这个顺序点：
 

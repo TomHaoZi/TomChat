@@ -67,7 +67,16 @@ remember() {
 
 publish() {
   local url="$1"
-  if [[ -n "$url" && -x "$PYTHON" && -f "$PUBLISH" ]]; then
+  local state="${TOMCHAT_DATA:-/var/lib/tomchat}/publish-watch.state"
+  local last=""
+  if [[ -f "$state" ]]; then
+    last="$(sed -n '1p' "$state" || true)"
+  fi
+  # 地址没变时交给 publish 服务按间隔重发，避免监视脚本每 90 秒打一次 ntfy。
+  if [[ -z "$url" || "$url" == "$last" ]]; then
+    return 0
+  fi
+  if [[ -x "$PYTHON" && -f "$PUBLISH" ]]; then
     "$PYTHON" "$PUBLISH" >/dev/null || true
   fi
 }

@@ -75,16 +75,24 @@ publish_if_needed() {
     return 0
   fi
   if [[ -x "$PYTHON" && -f "$PUBLISH" ]]; then
-    "$PYTHON" "$PUBLISH" >/dev/null
-    printf '%s\n%s\n' "$url" "$now" > "$STATE"
-    chown tomchat:tomchat "$STATE" 2>/dev/null || true
+    if "$PYTHON" "$PUBLISH" >/dev/null; then
+      printf '%s\n%s\n' "$url" "$now" > "$STATE"
+      chown tomchat:tomchat "$STATE" 2>/dev/null || true
+      return 0
+    fi
+    return 1
   fi
+  return 1
 }
 
 while true; do
+  wait_seconds=5
   if url="$(live_url)"; then
     remember "$url"
-    publish_if_needed "$url" || true
+    if ! publish_if_needed "$url"; then
+      # ntfy 限流时不要每 5 秒重发，否则下载客户端会一直看到旧地址。
+      wait_seconds=60
+    fi
   fi
-  sleep 5
+  sleep "$wait_seconds"
 done

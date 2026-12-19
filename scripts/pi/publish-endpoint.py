@@ -112,8 +112,13 @@ def publish(body: str) -> None:
         method="POST",
         headers={"User-Agent": "TomChat", "Title": "TomChat"},
     )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        response.read()
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise SystemExit(75) from exc
+        raise
 
 
 def write_public_key() -> None:

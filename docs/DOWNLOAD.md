@@ -1,6 +1,6 @@
 # 下载 TomChat
 
-macOS 和 Windows 都可以直接下载安装包使用。不用先装 Python。
+macOS 和 Windows 都可以直接下载安装包使用。不用下载代码，也不用先装 Python。
 
 安装包在 GitHub Releases：
 
@@ -9,7 +9,7 @@ macOS 和 Windows 都可以直接下载安装包使用。不用先装 Python。
 | 系统 | 下载这个文件 | 打开方式 |
 | --- | --- | --- |
 | macOS | `TomChat-macOS.zip` | 解开后打开 `TomChat.app`。第一次若被系统拦住，到「隐私与安全性」里选「仍要打开」。 |
-| Windows | `TomChat-Windows.zip` | 解开后运行 `TomChat.exe` |
+| Windows | `TomChat-Setup.exe` | 双击安装。装好后会打开 TomChat。 |
 
 ![登录页](images/demo-login.png)
 
@@ -28,10 +28,15 @@ macOS 和 Windows 都可以直接下载安装包使用。不用先装 Python。
 
 ## Windows
 
-1. 下载 `TomChat-Windows.zip`。
-2. 右键压缩包，选「全部解压缩」。
-3. 打开解压出来的文件夹，运行 `TomChat.exe`。
-4. 如果 Windows 提示「已保护你的电脑」，点「更多信息」，再点「仍要运行」。
+Windows 用户只下载 `TomChat-Setup.exe` 这一个文件。不要下载仓库里的源码，也不要另外安装 Python。
+
+1. 下载 `TomChat-Setup.exe`。
+2. 双击这个文件。
+3. 如果 Windows 提示「已保护你的电脑」，点「更多信息」，再点「仍要运行」。
+4. 按安装窗口点下去。装好后勾选打开 TomChat。
+5. 以后从开始菜单或桌面上的 TomChat 打开。
+
+如果只想免安装，也可以下载 `TomChat-Windows.zip`。解开后运行里面的 `TomChat.exe`，并保留同一文件夹里的其他文件。不要只把 `TomChat.exe` 单独拷走。
 
 ## 登录
 

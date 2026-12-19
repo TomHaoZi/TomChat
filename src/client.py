@@ -218,6 +218,7 @@ class ChatEngine:
     _waiters: dict[str, asyncio.Future] = field(default_factory=dict)
     _incoming_raw: asyncio.Queue = field(default_factory=asyncio.Queue)
     _tasks: list[asyncio.Task] = field(default_factory=list)
+    _dropping: bool = False
     _peer_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     _incoming_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _incoming_done: set[str] = field(default_factory=set)
@@ -341,8 +342,28 @@ class ChatEngine:
             return 1
         return CHUNK_WINDOW
 
+    async def drop_connection(self) -> None:
+        """关掉当前连接，保留本地资料，方便改试下一个地址。"""
+        self._dropping = True
+        tasks = list(self._tasks)
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.ws is not None:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+        self.connected = False
+        self._dropping = False
+
     async def connect(self, uri: str, intent: str = "auto") -> None:
         # 密文压不下去。默认的 permessage-deflate 会把大视频拖慢一个数量级。
+        if self.ws is not None or self._tasks:
+            await self.drop_connection()
         self._uri = uri
         self.ws = await websockets.connect(uri, **connect_kwargs())
         tune_tcp(self.ws)
@@ -581,7 +602,8 @@ class ChatEngine:
             for future in set(self._waiters.values()):
                 if not future.done():
                     future.set_exception(ProtocolError("连接断开"))
-            await self.inbox.put(Incoming("系统", "连接断开", None, "sys", "连接断开"))
+            if not self._dropping:
+                await self.inbox.put(Incoming("系统", "连接断开", None, "sys", "连接断开"))
 
     async def _processor(self) -> None:
         while True:

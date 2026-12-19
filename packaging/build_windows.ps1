@@ -1,4 +1,4 @@
-# 在 Windows 上打出 TomChat.exe，并压成 zip。
+# 在 Windows 上打出可直接安装的 TomChat-Setup.exe，并保留免安装压缩包。
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
@@ -30,6 +30,24 @@ if (Test-Path build) { Remove-Item -Recurse -Force build }
 if (Test-Path dist) { Remove-Item -Recurse -Force dist }
 & $VenvPython -m PyInstaller --noconfirm --clean packaging\tomchat.spec
 
+$Readme = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "packaging\windows-readme.txt")
+$Utf8Bom = New-Object System.Text.UTF8Encoding $true
+[System.IO.File]::WriteAllText((Join-Path $Root "dist\TomChat\使用说明.txt"), $Readme, $Utf8Bom)
+
 New-Item -ItemType Directory -Force -Path dist\release | Out-Null
 Compress-Archive -Path dist\TomChat -DestinationPath dist\release\TomChat-Windows.zip -Force
-Write-Host "Windows 安装包：dist\release\TomChat-Windows.zip"
+
+$IsccCandidates = @(
+  "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+  "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+)
+$Iscc = $IsccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $Iscc) {
+  throw "没有找到 Inno Setup，无法生成 TomChat-Setup.exe"
+}
+& $Iscc (Join-Path $Root "packaging\windows-setup.iss")
+if (-not (Test-Path (Join-Path $Root "dist\release\TomChat-Setup.exe"))) {
+  throw "TomChat-Setup.exe 没有生成"
+}
+Write-Host "Windows 安装包：dist\release\TomChat-Setup.exe"
+Write-Host "Windows 运行包：dist\release\TomChat-Windows.zip"

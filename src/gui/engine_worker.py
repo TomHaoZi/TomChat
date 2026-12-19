@@ -14,7 +14,7 @@ from src.attachments import attachment_view, preview_text
 from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, split_dm_conv
 from src.endpoints import default_host, default_port, remember_connected_uri, resolve_connection_uris
 from src.paths import user_db_path
-from src.protocol import fingerprint
+from src.protocol import ProtocolError, fingerprint
 from src.transport import websocket_uri
 from src.voice import wav_to_pcm
 
@@ -99,20 +99,27 @@ class EngineWorker(QThread):
 
     async def _connect_engine(self, engine: ChatEngine, config: ConnectionConfig) -> None:
         last_error: Exception | None = None
-        uris = await asyncio.to_thread(resolve_connection_uris, config.host, config.port)
-        for index, uri in enumerate(uris):
-            try:
-                if index:
-                    self.connectionChanged.emit(False, "正在改连当前服务器…")
-                await engine.connect(uri, intent=config.intent)
-                remember_connected_uri(uri)
-                return
-            except Exception as exc:
-                last_error = exc
-                if engine.connected or engine.ws is not None:
+        for round_index in range(4):
+            if round_index:
+                self.connectionChanged.emit(False, "还没连上，正在重新查找服务器…")
+                await asyncio.sleep(2)
+            uris = await asyncio.to_thread(resolve_connection_uris, config.host, config.port)
+            for index, uri in enumerate(uris):
+                try:
+                    if index or round_index:
+                        self.connectionChanged.emit(False, "正在改连当前服务器…")
+                    await engine.connect(uri, intent=config.intent)
+                    remember_connected_uri(uri)
+                    return
+                except ProtocolError:
+                    await engine.drop_connection()
                     raise
+                except Exception as exc:
+                    last_error = exc
+                    await engine.drop_connection()
         if last_error is not None:
             raise last_error
+        raise RuntimeError("连不上服务器")
 
     def _discard_db(self, db_path: str) -> None:
         from pathlib import Path
@@ -264,20 +271,20 @@ class EngineWorker(QThread):
         old = self.engine
         if old is not None:
             await old.close()
-        for attempt in range(1, 7):
-            if self._stopping:
-                return
+        attempt = 0
+        while not self._stopping:
+            attempt += 1
             try:
                 if attempt > 1:
-                    await asyncio.sleep(min(12, 0.5 * (2 ** (attempt - 2))))
+                    await asyncio.sleep(min(15, 0.8 * (2 ** min(attempt - 2, 4))))
                 await self._open_engine()
                 self.connectionChanged.emit(True, "已重新连接")
                 return
-            except Exception as exc:
-                self.connectionChanged.emit(
-                    False, f"重连失败（{attempt}/6）：{exc}"
-                )
-        self.fatalError.emit("无法重新连接服务器，请检查服务器地址")
+            except ProtocolError as exc:
+                self.fatalError.emit(str(exc))
+                return
+            except Exception:
+                self.connectionChanged.emit(False, "连接断开，正在重新查找服务器…")
 
     async def _pump_commands(self) -> None:
         assert self._commands is not None

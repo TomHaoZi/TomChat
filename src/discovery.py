@@ -19,8 +19,9 @@ from src.transport import websocket_uri
 DISCOVERY_TOPIC = "tomchat-haozi-endpoint"
 NTFY_POLL = f"https://ntfy.sh/{DISCOVERY_TOPIC}/json?poll=1&since=12h"
 GITHUB_ENDPOINTS = (
-    "https://raw.githubusercontent.com/TomHaoZi/TomChat/main/packaging/endpoint.txt",
     "https://cdn.jsdelivr.net/gh/TomHaoZi/TomChat@main/packaging/endpoint.txt",
+    "https://api.github.com/repos/TomHaoZi/TomChat/contents/packaging/endpoint.txt?ref=main",
+    "https://raw.githubusercontent.com/TomHaoZi/TomChat/main/packaging/endpoint.txt",
 )
 ALLOWED_SUFFIXES = (
     ".lhr.life",
@@ -94,7 +95,10 @@ def verify_announcement(message: str, public_key: bytes | None = None) -> str:
 
 
 def _fetch(url: str) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": "TomChat"})
+    headers = {"User-Agent": "TomChat"}
+    if "api.github.com" in url:
+        headers["Accept"] = "application/vnd.github.raw"
+    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
         return response.read().decode("utf-8", "replace")
 
@@ -130,16 +134,22 @@ def fetch_signed_url(public_key: bytes | None = None) -> str:
     return newest_url
 
 
-def fetch_github_url() -> str:
+def fetch_github_urls() -> list[str]:
+    found: list[str] = []
     for url in GITHUB_ENDPOINTS:
         try:
             text = _fetch(url)
         except (urllib.error.URLError, TimeoutError, OSError):
             continue
-        found = normalize_public_url(text.splitlines()[0] if text else "")
-        if found:
-            return found
-    return ""
+        clean = normalize_public_url(text.splitlines()[0] if text else "")
+        if clean and clean not in found:
+            found.append(clean)
+    return found
+
+
+def fetch_github_url() -> str:
+    urls = fetch_github_urls()
+    return urls[0] if urls else ""
 
 
 def cached_public_url() -> str:
@@ -180,7 +190,8 @@ def public_url_responds(url: str, timeout: float = 3) -> bool:
 def published_public_urls() -> list[str]:
     """按新鲜程度返回公网地址。还能打开的排在前面。"""
     ordered: list[str] = []
-    for url in (fetch_signed_url(), cached_public_url(), fetch_github_url(), _read_resource("endpoint.txt")):
+    candidates = [fetch_signed_url(), cached_public_url(), *fetch_github_urls(), _read_resource("endpoint.txt")]
+    for url in candidates:
         clean = normalize_public_url(url)
         if clean and clean not in ordered:
             ordered.append(clean)
