@@ -18,10 +18,12 @@ from PySide6.QtWidgets import (
 )
 
 from src import PROJECT_NAME
+from src.endpoints import default_host, default_port
 from src.gui.engine_worker import ConnectionConfig
 from src.gui.icons import paint_icon
 from src.gui.theme import stylesheet
 from src.gui.widgets import ui_font
+from src.paths import user_db_path
 
 
 class _Logo(QWidget):
@@ -76,12 +78,12 @@ class LoginDialog(QDialog):
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setPlaceholderText("口令")
         self.password.setFixedHeight(42)
-        self.host = QLineEdit("127.0.0.1")
-        self.host.setPlaceholderText("IP、域名或 wss://穿透地址")
+        self.host = QLineEdit(default_host())
+        self.host.setPlaceholderText("树莓派地址、域名或 wss://穿透地址")
         self.host.setFixedHeight(42)
         self.port = QSpinBox()
         self.port.setRange(1, 65535)
-        self.port.setValue(8765)
+        self.port.setValue(default_port())
         self.port.setFixedHeight(42)
         endpoint = QWidget()
         endpoint_row = QHBoxLayout(endpoint)
@@ -139,9 +141,9 @@ class LoginDialog(QDialog):
         config = ConnectionConfig(
             username=username,
             password=password,
-            host=self.host.text().strip() or "127.0.0.1",
+            host=self.host.text().strip() or default_host(),
             port=self.port.value(),
-            db_path=f"data/{username}.db",
+            db_path=user_db_path(username),
         )
         self.set_busy(True, "正在连接…")
         self.connectRequested.emit(config)

@@ -14,3 +14,8 @@ data/*.attachments/
 *.egg-info/
 dist/
 build/
+.venv-pack/
+packaging/TomChat.iconset/
+packaging/TomChat.icns
+packaging/TomChat.ico
+packaging/icon.png

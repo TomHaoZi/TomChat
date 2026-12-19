@@ -3,6 +3,7 @@ Description=TomChat localhost.run public tunnel
 After=network-online.target tomchat.service
 Wants=network-online.target
 Requires=tomchat.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

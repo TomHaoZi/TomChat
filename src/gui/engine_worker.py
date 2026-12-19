@@ -12,6 +12,8 @@ from PySide6.QtCore import QThread, Signal
 
 from src.attachments import attachment_view, preview_text
 from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, split_dm_conv
+from src.endpoints import connection_uris, default_host, default_port
+from src.paths import user_db_path
 from src.protocol import fingerprint
 from src.transport import websocket_uri
 from src.voice import wav_to_pcm
@@ -21,8 +23,8 @@ from src.voice import wav_to_pcm
 class ConnectionConfig:
     username: str
     password: str
-    host: str = "127.0.0.1"
-    port: int = 8765
+    host: str = default_host()
+    port: int = default_port()
     db_path: str = ""
 
     @property
@@ -94,9 +96,25 @@ class EngineWorker(QThread):
                 self.engine = None
             self.connectionChanged.emit(False, "已退出")
 
+    async def _connect_engine(self, engine: ChatEngine, config: ConnectionConfig) -> None:
+        last_error: Exception | None = None
+        uris = connection_uris(config.host, config.port)
+        for index, uri in enumerate(uris):
+            try:
+                if index:
+                    self.connectionChanged.emit(False, "局域网不通，改走公网…")
+                await engine.connect(uri)
+                return
+            except Exception as exc:
+                last_error = exc
+                if engine.connected or engine.ws is not None:
+                    raise
+        if last_error is not None:
+            raise last_error
+
     async def _open_engine(self) -> None:
         config = self.config
-        db_path = config.db_path or f"data/{config.username}.db"
+        db_path = config.db_path or user_db_path(config.username)
         self.connectionChanged.emit(False, "正在解锁本地保险库…")
         engine = ChatEngine.open(config.username, config.password, db_path)
         engine.on_file_progress = self._emit_file_progress
@@ -104,9 +122,9 @@ class EngineWorker(QThread):
         engine.on_call_audio = self._emit_call_audio
         self.engine = engine
         outbox_before = set(engine.store.list_outbox_peers())
-        self.connectionChanged.emit(False, "正在建立安全连接…")
+        self.connectionChanged.emit(False, "正在连接树莓派…")
         try:
-            await engine.connect(config.uri)
+            await self._connect_engine(engine, config)
         except Exception:
             await engine.close()
             self.engine = None

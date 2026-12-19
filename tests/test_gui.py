@@ -84,6 +84,7 @@ def test_login_and_modern_chat_window() -> None:
     login = LoginDialog()
     assert PROJECT_NAME in login.windowTitle()
     assert login.username.text() == "alice"
+    assert login.host.text() == "192.168.0.8"
 
     worker = FakeWorker()
     window = MainWindow(worker, snapshot())

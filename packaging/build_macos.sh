@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# 在 macOS 上打出可直接打开的 TomChat.app，并压成 zip。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+PYTHON="${PYTHON:-python3.12}"
+if ! command -v "$PYTHON" >/dev/null 2>&1; then
+  PYTHON=python3
+fi
+
+"$PYTHON" -m venv .venv-pack
+# shellcheck disable=SC1091
+source .venv-pack/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt 'pyinstaller>=6.11'
+
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+python packaging/make_icon.py packaging/icon.png
+
+ICONSET="packaging/TomChat.iconset"
+rm -rf "$ICONSET"
+mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" packaging/icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z "$double" "$double" packaging/icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o packaging/TomChat.icns
+
+if [[ -n "${TOMCHAT_PUBLIC_URI:-}" ]]; then
+  printf '%s\n' "$TOMCHAT_PUBLIC_URI" > packaging/public-uri.txt
+else
+  : > packaging/public-uri.txt
+fi
+
+rm -rf build dist
+pyinstaller --noconfirm --clean packaging/tomchat.spec
+
+mkdir -p dist/release
+ditto -c -k --keepParent dist/TomChat.app dist/release/TomChat-macOS.zip
+echo "macOS 安装包：dist/release/TomChat-macOS.zip"
