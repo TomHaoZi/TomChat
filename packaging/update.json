@@ -1,12 +1,12 @@
 {
   "version": "1.1.0",
-  "notes": "朋友圈可以点赞和回复，通话改为双方直连，并支持视频。软件里可以直接更新。",
+  "notes": "打开 TomChat 后如果有新版本，点「立即更新」即可，不用重新下载安装。",
   "windows": {
     "name": "TomChat-Setup.exe",
-    "sha256": ""
+    "sha256": "602afe294160bc867b4c4daa711d22713ba3f8e78d4e1bd2c1002fcf69afb809"
   },
   "macos": {
     "name": "TomChat-macOS.zip",
-    "sha256": ""
+    "sha256": "d187d008b4f11ac24d3c5a0487b1a883ca74d921894c43ceaf1dd42636997620"
   }
 }
