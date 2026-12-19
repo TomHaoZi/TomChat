@@ -194,6 +194,12 @@ class ClientStore:
                 peer TEXT PRIMARY KEY,
                 blob BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS session_archive (
+                peer TEXT NOT NULL,
+                idx INTEGER NOT NULL,
+                blob BLOB NOT NULL,
+                PRIMARY KEY (peer, idx)
+            );
             CREATE TABLE IF NOT EXISTS outbox (
                 peer TEXT PRIMARY KEY,
                 blob BLOB NOT NULL
@@ -551,6 +557,31 @@ class ClientStore:
         if not row:
             return None
         return _state_from_json(decrypt_blob(self._require_key(), row[0]))
+
+    def save_session_archive(self, peer: str, states: list[RatchetState]) -> None:
+        key = self._require_key()
+        with self.conn:
+            self.conn.execute("DELETE FROM session_archive WHERE peer=?", (peer,))
+            for index, state in enumerate(states):
+                blob = encrypt_blob(key, _state_to_json(state))
+                self.conn.execute(
+                    "INSERT INTO session_archive(peer, idx, blob) VALUES(?,?,?)",
+                    (peer, index, blob),
+                )
+
+    def load_session_archive(self, peer: str) -> list[RatchetState]:
+        rows = self.conn.execute(
+            "SELECT blob FROM session_archive WHERE peer=? ORDER BY idx",
+            (peer,),
+        ).fetchall()
+        key = self._require_key()
+        return [_state_from_json(decrypt_blob(key, row[0])) for row in rows]
+
+    def list_session_archive_peers(self) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT DISTINCT peer FROM session_archive ORDER BY peer"
+        ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def list_sessions(self) -> list[str]:
         rows = self.conn.execute("SELECT peer FROM sessions").fetchall()

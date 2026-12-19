@@ -205,6 +205,7 @@ class ChatEngine:
     last_error: str | None = None
     inbox: asyncio.Queue[Incoming] = field(default_factory=asyncio.Queue)
     pending_x3dh: dict[str, Any] = field(default_factory=dict)
+    session_archive: dict[str, list[RatchetState]] = field(default_factory=dict)
     online_users: set[str] = field(default_factory=set)
     directory: list[str] = field(default_factory=list)
     connected: bool = False
@@ -273,12 +274,16 @@ class ChatEngine:
             state = store.load_session(peer)
             if state:
                 engine.sessions[peer] = state
+        for peer in store.list_session_archive_peers():
+            engine.session_archive[peer] = store.load_session_archive(peer)
         return engine
 
     def persist(self) -> None:
         self.store.save_identity(self.identity)
         for peer, state in self.sessions.items():
             self.store.save_session(peer, state)
+        for peer, states in self.session_archive.items():
+            self.store.save_session_archive(peer, states)
         for name, members in self.groups.items():
             self.store.save_group(name, members)
         for name, chain in self.group_chain.items():
@@ -2731,6 +2736,51 @@ class ChatEngine:
         if failed:
             raise failed[0]
 
+    def _archive_session(self, peer: str, state: RatchetState) -> None:
+        bucket = self.session_archive.setdefault(peer, [])
+        bucket.append(state)
+        if len(bucket) > 4:
+            del bucket[:-4]
+        self.store.save_session_archive(peer, bucket)
+
+    async def _decrypt_existing_session(
+        self, sender: str, ratchet_msg: Any, init: Any
+    ) -> tuple[RatchetState, bytes, bytes] | None:
+        """先试当前会话，再试双方同时开口时留下的旧会话。"""
+        candidates: list[RatchetState] = []
+        current = self.sessions.get(sender)
+        if current is not None:
+            candidates.append(current)
+        candidates.extend(self.session_archive.get(sender, []))
+        last_error: Exception | None = None
+        for state in candidates:
+            try:
+                if state.remote_pq_pk is None and ratchet_msg.pq_ct is not None:
+                    # 旧会话收到带 PQ 的链：补拉对端 PQK 并固定，完成迁移。
+                    state.remote_pq_pk = await self._upgrade_pq_key(sender)
+                    if state.remote_pq_pk is None:
+                        raise RatchetError("协议错误", "对端没有 PQK，无法迁移该会话")
+                    if state is current:
+                        self.store.save_session(sender, state)
+                    else:
+                        self.store.save_session_archive(
+                            sender, self.session_archive.get(sender, [])
+                        )
+                plaintext, mk = decrypt(
+                    state, ratchet_msg, pq_priv=self.identity.pq_priv
+                )
+                return state, plaintext, mk
+            except ReplayError:
+                raise
+            except (GCMError, RatchetError) as exc:
+                last_error = exc
+        if last_error is not None and init is not None:
+            # 双方同时开口时，旧会话解不开对方的新握手，下面按新会话再试。
+            return None
+        if last_error is not None:
+            raise last_error
+        return None
+
     async def _decrypt_envelope(
         self, sender: str, payload: dict[str, Any]
     ) -> tuple[str, str | None, str, Any, dict[str, Any]]:
@@ -2739,7 +2789,10 @@ class ChatEngine:
         consumed_opk: bytes | None = None
         consumed_pq: bytes | None = None
         handshake_pq: str | None = None
-        if sender not in self.sessions:
+        opened = await self._decrypt_existing_session(sender, ratchet_msg, init)
+        if opened is not None:
+            state, plaintext, mk = opened
+        elif sender not in self.sessions or init is not None:
             if init is None:
                 raise X3DHError("没有会话且缺少 X3DH 初始消息")
             ik_sign, ik_dh, server_pq = await self.fetch_user(sender)
@@ -2831,17 +2884,11 @@ class ChatEngine:
                 handshake_pq=handshake_pq,
             )
             new_identity = True
+            plaintext, mk = decrypt(
+                state, ratchet_msg, pq_priv=self.identity.pq_priv
+            )
         else:
-            state = self.sessions[sender]
-            if state.remote_pq_pk is None and ratchet_msg.pq_ct is not None:
-                # 旧会话收到带 PQ 的链：补拉对端 PQK 并固定，完成迁移。
-                state.remote_pq_pk = await self._upgrade_pq_key(sender)
-                if state.remote_pq_pk is None:
-                    raise RatchetError("协议错误", "对端没有 PQK，无法迁移该会话")
-                self.store.save_session(sender, state)
-        plaintext, mk = decrypt(
-            state, ratchet_msg, pq_priv=self.identity.pq_priv
-        )
+            raise X3DHError("没有会话且缺少 X3DH 初始消息")
         # 解开后的 MK 立即丢掉。跳过缓存里的那一把已在 decrypt 内弹出。
         del mk
         file_meta = None
@@ -2904,13 +2951,19 @@ class ChatEngine:
         ) as exc:
             raise GCMError("GCM 失败：消息语义元数据不一致") from exc
         if new_identity:
+            previous = self.sessions.get(sender)
+            if previous is not None:
+                self._archive_session(sender, previous)
             self.sessions[sender] = state
             if consumed_opk is not None:
                 self.identity.take_opk(consumed_opk)
             if consumed_pq is not None:
                 self.identity.take_pq_opk(consumed_pq)
             self.store.save_identity(self.identity)
-        self.store.save_session(sender, state)
+        if self.sessions.get(sender) is state:
+            self.store.save_session(sender, state)
+        else:
+            self.store.save_session_archive(sender, self.session_archive.get(sender, []))
         if new_identity and (
             self.identity.needs_refill() or self.identity.needs_pq_refill()
         ):

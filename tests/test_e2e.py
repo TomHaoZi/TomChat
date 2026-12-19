@@ -202,3 +202,44 @@ async def _e2e(tmp_path: Path) -> None:
         await bob.connect(uri)
         assert (await wait_pred(bob, lambda i: i.text == "离线也能到", timeout=15)).text == "离线也能到"
         await bob.close()
+
+
+def test_simultaneous_first_messages_still_arrive(tmp_path: Path) -> None:
+    asyncio.run(_simultaneous_first_messages(tmp_path))
+
+
+async def _simultaneous_first_messages(tmp_path: Path) -> None:
+    store = ServerStore(tmp_path / "server.db")
+    server = ChatServer(store)
+    async with websockets.serve(
+        server.handler, "127.0.0.1", 0, max_size=64 * 1024, compression=None
+    ) as srv:
+        uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
+        alice = engine(tmp_path, "alice")
+        bob = engine(tmp_path, "bob")
+        await alice.connect(uri)
+        await bob.connect(uri)
+        await make_friends(alice, bob)
+        await asyncio.gather(
+            alice.send_text("甲先开口", peer="bob"),
+            bob.send_text("乙先开口", peer="alice"),
+        )
+        assert (await wait_pred(alice, lambda item: item.text == "乙先开口")).text == "乙先开口"
+        assert (await wait_pred(bob, lambda item: item.text == "甲先开口")).text == "甲先开口"
+        await alice.send_text("甲再发", peer="bob")
+        await bob.send_text("乙再发", peer="alice")
+        assert (await wait_pred(bob, lambda item: item.text == "甲再发")).text == "甲再发"
+        assert (await wait_pred(alice, lambda item: item.text == "乙再发")).text == "乙再发"
+        await alice.close()
+        await bob.close()
+
+        alice = ChatEngine.open("alice", "password123", str(tmp_path / "alice.db"))
+        bob = ChatEngine.open("bob", "password123", str(tmp_path / "bob.db"))
+        await alice.connect(uri)
+        await bob.connect(uri)
+        await alice.send_text("重开以后", peer="bob")
+        assert (await wait_pred(bob, lambda item: item.text == "重开以后")).text == "重开以后"
+        await bob.send_text("重开回复", peer="alice")
+        assert (await wait_pred(alice, lambda item: item.text == "重开回复")).text == "重开回复"
+        await alice.close()
+        await bob.close()
