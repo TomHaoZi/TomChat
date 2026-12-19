@@ -61,14 +61,20 @@ class LoginDialog(QDialog):
 
         card_layout.addWidget(_Logo(), alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        title = QLabel(PROJECT_NAME)
+        title = QLabel("TomChat")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setWordWrap(True)
         title.setObjectName("title")
         from PySide6.QtGui import QFont
 
-        title.setFont(ui_font(20, QFont.Weight.DemiBold))
+        title.setFont(ui_font(22, QFont.Weight.DemiBold))
         card_layout.addWidget(title)
+
+        subtitle = QLabel("基于 ECDH 与 AES-GCM\n的端到端加密聊天室")
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        subtitle.setWordWrap(True)
+        subtitle.setObjectName("secondary")
+        subtitle.setFont(ui_font(13))
+        card_layout.addWidget(subtitle)
         card_layout.addSpacing(12)
 
         self.username = QLineEdit("alice")

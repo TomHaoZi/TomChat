@@ -6,7 +6,7 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from src import PROJECT_NAME
 from src.gui.login_dialog import LoginDialog
@@ -82,9 +82,17 @@ def snapshot() -> dict:
 def test_login_and_modern_chat_window() -> None:
     qt = app()
     login = LoginDialog()
+    login.resize(480, 640)
+    login.show()
+    qt.processEvents()
     assert PROJECT_NAME in login.windowTitle()
     assert login.username.text() == "alice"
     assert login.host.text() == "192.168.0.8"
+    titles = [label.text() for label in login.findChildren(QLabel) if label.objectName() == "title"]
+    assert titles == ["TomChat"]
+    subtitles = [label.text() for label in login.findChildren(QLabel) if "加密聊天室" in label.text()]
+    assert subtitles
+    assert subtitles[0].splitlines()[-1] == "的端到端加密聊天室"
 
     worker = FakeWorker()
     window = MainWindow(worker, snapshot())
