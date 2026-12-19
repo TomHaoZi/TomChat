@@ -62,6 +62,7 @@ a = Analysis(
         "src.gui.main_window",
         "src.gui.login_dialog",
         "src.gui.call_video",
+        "src.gui.call_screen",
         "src.update",
         "src.version",
         "src.direct_call",
@@ -112,11 +113,12 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "TomChat",
             "CFBundleDisplayName": "TomChat",
-            "CFBundleShortVersionString": "1.2.1",
-            "CFBundleVersion": "1.2.1",
+            "CFBundleShortVersionString": "1.2.2",
+            "CFBundleVersion": "1.2.2",
             "NSHighResolutionCapable": True,
             "NSMicrophoneUsageDescription": "TomChat 需要麦克风来发送语音和通话。",
             "NSCameraUsageDescription": "TomChat 需要摄像头来进行视频通话。",
+            "NSScreenCaptureUsageDescription": "TomChat 需要录制屏幕，才能在通话中共享屏幕。",
             "LSMinimumSystemVersion": "12.0",
         },
     )

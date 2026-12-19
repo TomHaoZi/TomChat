@@ -228,9 +228,7 @@ async def _video_cache(alice, bob, tmp_path: Path):
     file_id = str(item.attachment.get("file_id") or item.attachment.get("id"))
     cache = attachment_root(bob.store.path) / "cipher" / file_id
     assert cache.is_dir()
-    stored = b"".join(
-        (cache / str(index)).read_bytes() for index in range(len(list(cache.iterdir())))
-    )
+    stored = (cache / "chunks.bin").read_bytes()
     assert MARKER not in stored
     plain_copy = attachment_root(bob.store.path) / "files" / file_id
     assert not plain_copy.exists()

@@ -91,6 +91,7 @@ class CallOverlay(QWidget):
     rejectClicked = Signal()
     hangupClicked = Signal()
     cameraClicked = Signal()
+    shareClicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -104,6 +105,9 @@ class CallOverlay(QWidget):
         self._media = "audio"
         self._path = ""
         self._camera_off = False
+        self._sharing = False
+        self._remote_share = False
+        self._remote_share_at = 0.0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 36, 24, 28)
@@ -138,15 +142,18 @@ class CallOverlay(QWidget):
         self.reject_button = CallRoundButton("callReject", "挂断", "phone")
         self.mute_button = CallRoundButton("callMute", "静音", "mic")
         self.camera_button = CallRoundButton("callCamera", "摄像头", "camera")
+        self.share_button = CallRoundButton("callShare", "共享屏幕", "screen")
         self.hangup_button = CallRoundButton("callHangup", "挂断", "phone")
         self.accept_button.clicked.connect(lambda _checked=False: self.acceptClicked.emit())
         self.reject_button.clicked.connect(lambda _checked=False: self.rejectClicked.emit())
         self.mute_button.clicked.connect(self._toggle_mute)
         self.camera_button.clicked.connect(self._toggle_camera)
+        self.share_button.clicked.connect(self._toggle_share)
         self.hangup_button.clicked.connect(lambda _checked=False: self.hangupClicked.emit())
         buttons.addWidget(self.accept_button)
         buttons.addWidget(self.mute_button)
         buttons.addWidget(self.camera_button)
+        buttons.addWidget(self.share_button)
         buttons.addWidget(self.reject_button)
         buttons.addWidget(self.hangup_button)
         buttons.addStretch(1)
@@ -194,6 +201,8 @@ class CallOverlay(QWidget):
         self._path = str(state.get("path") or "")
         if phase != "active":
             self._camera_off = False
+            self._sharing = False
+            self._remote_share = False
             self.remote_video.hide()
             self.remote_video.clear()
         self.name_label.setText(title or self._peer)
@@ -202,9 +211,15 @@ class CallOverlay(QWidget):
         self.accept_button.setVisible(phase == "incoming")
         self.reject_button.setVisible(phase == "incoming")
         self.mute_button.setVisible(phase == "active")
-        self.camera_button.setVisible(phase == "active" and self._media == "video")
+        self.camera_button.setVisible(phase == "active" and self._media == "video" and not self._sharing)
+        self.share_button.setVisible(phase == "active")
         self.hangup_button.setVisible(phase in {"outgoing", "active"})
-        self.avatar.setVisible(not (phase == "active" and self._media == "video" and self.remote_video.pixmap() is not None))
+        if self._sharing:
+            self.avatar.hide()
+        else:
+            self.avatar.setVisible(
+                not (phase == "active" and self._media == "video" and self.remote_video.pixmap() is not None)
+            )
         self._paint_buttons()
         self._tick()
         if phase == "active":
@@ -243,6 +258,13 @@ class CallOverlay(QWidget):
         self.camera_button.set_colors(camera_fill, text, camera_icon, 0)
         self.camera_button.set_icon("camera-off" if self._camera_off else "camera")
         self.camera_button.set_label("打开摄像头" if self._camera_off else "关闭摄像头")
+        share_fill = palette.accent if palette is not None and self._sharing else (
+            palette.bg_input if palette is not None else "#242F3D"
+        )
+        share_icon = "#FFFFFF" if self._sharing else text
+        self.share_button.set_colors(share_fill, text, share_icon, 0)
+        self.share_button.set_icon("screen")
+        self.share_button.set_label("停止共享" if self._sharing else "共享屏幕")
 
     def _toggle_mute(self, _checked: bool = False) -> None:
         self._muted = not self._muted
@@ -253,27 +275,56 @@ class CallOverlay(QWidget):
         self._paint_buttons()
         self.cameraClicked.emit()
 
+    def _toggle_share(self, _checked: bool = False) -> None:
+        self.shareClicked.emit()
+
+    def set_sharing(self, sharing: bool) -> None:
+        self._sharing = bool(sharing)
+        if self._sharing:
+            self.remote_video.hide()
+            self.avatar.hide()
+        self.camera_button.setVisible(self._phase == "active" and self._media == "video" and not self._sharing)
+        self._paint_buttons()
+        self._tick()
+
+    @property
+    def sharing(self) -> bool:
+        return self._sharing
+
+    @property
+    def remote_share(self) -> bool:
+        return self._remote_share
+
     @property
     def camera_off(self) -> bool:
         return self._camera_off
 
     def show_remote_jpeg(self, jpeg: bytes) -> None:
+        if self._sharing:
+            return
         image = QImage.fromData(jpeg, "JPEG")
         if image.isNull():
             return
         from PySide6.QtGui import QPixmap
+        import time
 
+        wide = image.width() >= 480 or image.height() >= 360
+        self._remote_share = wide
+        self._remote_share_at = time.monotonic()
         pix = QPixmap.fromImage(image)
+        limit_h = max(280, self.height() - 220) if wide else 280
+        self.remote_video.setMinimumHeight(limit_h if wide else 180)
         self.remote_video.setPixmap(
             pix.scaled(
                 max(240, self.width() - 48),
-                280,
+                limit_h,
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.FastTransformation,
+                Qt.TransformationMode.SmoothTransformation if wide else Qt.TransformationMode.FastTransformation,
             )
         )
         self.remote_video.show()
         self.avatar.hide()
+        self._tick()
 
     def _tick(self) -> None:
         if self._phase == "outgoing":
@@ -284,6 +335,16 @@ class CallOverlay(QWidget):
             clock = format_call_clock(elapsed_seconds(self._started, time.time()))
             if self._path == "direct":
                 clock += " · 直连"
+            if self._sharing:
+                clock += " · 正在共享屏幕"
+            elif self._remote_share:
+                if time.monotonic() - self._remote_share_at > 2.0:
+                    self._remote_share = False
+                    self.remote_video.hide()
+                    self.remote_video.clear()
+                    self.avatar.show()
+                else:
+                    clock += " · 对方正在共享屏幕"
             self.status_label.setText(clock)
         else:
             self.status_label.setText("")

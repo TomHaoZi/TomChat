@@ -20,7 +20,7 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from src.fileio import pread
+from src.fileio import pread, pwrite
 from src.voice import format_duration, read_voice
 
 MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024
@@ -33,6 +33,7 @@ FILE_KEY_LEN = 32
 FILE_ID_LEN = 16
 NONCE_PREFIX_LEN = 8
 GCM_TAG_LEN = 16
+PACKED_CIPHER = "chunks.bin"
 MAX_NAME_LEN = 120
 _MIME_RE = re.compile(r"^[\w.+-]+/[\w.+-]+$")
 
@@ -106,6 +107,59 @@ def plaintext_len(size: int, chunks: int, index: int) -> int:
 
 def cipher_len(size: int, chunks: int, index: int) -> int:
     return plaintext_len(size, chunks, index) + GCM_TAG_LEN
+
+
+def cipher_offset(size: int, chunks: int, index: int) -> int:
+    if index < 0 or index >= chunks:
+        raise AttachmentError("分片序号无效")
+    return index * (plain_chunk_size(size, chunks) + GCM_TAG_LEN)
+
+
+def read_cipher_chunk(folder: Path, meta: FileMeta, index: int) -> bytes:
+    """新缓存是一个连续文件。旧缓存仍按序号分成很多小文件。"""
+    expect = cipher_len(meta.size, meta.chunks, index)
+    packed = folder / PACKED_CIPHER
+    if packed.is_file():
+        fd = os.open(packed, os.O_RDONLY)
+        try:
+            blob = pread(fd, expect, cipher_offset(meta.size, meta.chunks, index))
+        finally:
+            os.close(fd)
+    else:
+        path = folder / str(index)
+        if not path.is_file():
+            raise AttachmentError("加密缓存损坏")
+        blob = path.read_bytes()
+    if len(blob) != expect:
+        raise AttachmentError("加密缓存损坏")
+    return blob
+
+
+class CipherPack:
+    """把密文分片写进同一个文件，超大视频也不会生成十几万个小文件。"""
+
+    def __init__(self, folder: Path, meta: FileMeta) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        self.meta = meta
+        self.path = folder / PACKED_CIPHER
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        total = cipher_offset(meta.size, meta.chunks, meta.chunks - 1) + cipher_len(
+            meta.size, meta.chunks, meta.chunks - 1
+        )
+        os.ftruncate(self.fd, total)
+
+    def write(self, index: int, ciphertext: bytes) -> None:
+        expect = cipher_len(self.meta.size, self.meta.chunks, index)
+        if len(ciphertext) != expect:
+            raise AttachmentError("加密缓存损坏")
+        written = pwrite(self.fd, ciphertext, cipher_offset(self.meta.size, self.meta.chunks, index))
+        if written != expect:
+            raise AttachmentError("加密缓存损坏")
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
 
 def new_file_meta(size: int, name: str, mime: str | None = None) -> FileMeta:
@@ -196,7 +250,19 @@ def seal_path(
     folder.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     sealed = 0
+    pack: CipherPack | None = None
     try:
+        meta_stub = FileMeta(
+            file_id=file_id,
+            key=key,
+            nonce_prefix=prefix,
+            sha256=b"\x00" * 32,
+            size=size,
+            chunks=chunks_n,
+            name="file",
+            mime="application/octet-stream",
+        )
+        pack = CipherPack(folder, meta_stub)
         with src.open("rb") as handle:
             for index in range(chunks_n):
                 want = plaintext_len(size, chunks_n, index)
@@ -212,10 +278,14 @@ def seal_path(
                     piece,
                     chunk_aad(file_id, index, chunks_n),
                 )
-                (folder / str(index)).write_bytes(ciphertext)
+                pack.write(index, ciphertext)
     except Exception:
+        if pack is not None:
+            pack.close()
         shutil.rmtree(folder, ignore_errors=True)
         raise
+    if pack is not None:
+        pack.close()
     safe_name = clean_name(name)
     safe_mime = mime if isinstance(mime, str) and _MIME_RE.fullmatch(mime) else guess_mime(safe_name)
     return FileMeta(
@@ -242,7 +312,7 @@ def materialize_plain(meta: FileMeta, cache_dir: Path, dest: Path) -> None:
     try:
         with partial.open("wb") as handle:
             for index in range(meta.chunks):
-                ciphertext = (cache_dir / str(index)).read_bytes()
+                ciphertext = read_cipher_chunk(cache_dir, meta, index)
                 piece = decrypt_chunk(meta, index, ciphertext)
                 digest.update(piece)
                 handle.write(piece)
@@ -266,9 +336,7 @@ def export_cipher_pack(cache_dir: Path, meta: FileMeta, dest: Path) -> None:
             handle.write(meta.file_id)
             handle.write(meta.chunks.to_bytes(4, "big"))
             for index in range(meta.chunks):
-                blob = (cache_dir / str(index)).read_bytes()
-                if len(blob) != cipher_len(meta.size, meta.chunks, index):
-                    raise AttachmentError("加密缓存损坏")
+                blob = read_cipher_chunk(cache_dir, meta, index)
                 handle.write(len(blob).to_bytes(8, "big"))
                 handle.write(blob)
         os.chmod(partial, 0o600)

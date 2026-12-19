@@ -29,6 +29,9 @@ from rich.text import Text
 
 from src import PROJECT_ABSTRACT, PROJECT_NAME
 from src.call import (
+    CALL_VIDEO_PIECE,
+    MAX_CALL_VIDEO_BYTES,
+    MAX_CALL_VIDEO_PIECES,
     CALLEE_TIMEOUT,
     FRAME_BYTES,
     RING_TIMEOUT,
@@ -50,9 +53,11 @@ from src.attachments import (
     AttachmentError,
     attachment_root,
     attachment_view,
+    CipherPack,
     cipher_len,
     clear_playback_files,
     decrypt_chunk,
+    read_cipher_chunk,
     display_text,
     encrypt_chunk,
     export_cipher_pack,
@@ -1190,9 +1195,9 @@ class ChatEngine:
 
     def offer_call_video(self, jpeg: bytes) -> None:
         session = self._call
-        if session is None or session.phase != "active" or session.media != "video":
+        if session is None or session.phase != "active":
             return
-        if not isinstance(jpeg, (bytes, bytearray)) or not jpeg or len(jpeg) > 48_000:
+        if not isinstance(jpeg, (bytes, bytearray)) or not jpeg or len(jpeg) > MAX_CALL_VIDEO_BYTES:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -1205,9 +1210,9 @@ class ChatEngine:
         if session is None or session.phase != "active":
             return
         frame_id = session.send_seq & 0xFFFFFFFF
-        piece_size = 900
+        piece_size = CALL_VIDEO_PIECE
         count = (len(jpeg) + piece_size - 1) // piece_size
-        if count < 1 or count > 64:
+        if count < 1 or count > MAX_CALL_VIDEO_PIECES:
             return
         for index in range(count):
             piece = jpeg[index * piece_size : (index + 1) * piece_size]
@@ -1351,8 +1356,8 @@ class ChatEngine:
         except Exception:
             return
         session.recv_seen.add(seq)
-        if len(session.recv_seen) > 256:
-            session.recv_seen = set(sorted(session.recv_seen)[-128:])
+        if len(session.recv_seen) > 4096:
+            session.recv_seen = set(sorted(session.recv_seen)[-2048:])
         if plain.startswith(b"A"):
             pcm = plain[1:]
             if pcm and len(pcm) <= FRAME_BYTES and len(pcm) % 2 == 0:
@@ -1363,7 +1368,7 @@ class ChatEngine:
         frame_id = int.from_bytes(plain[1:5], "big")
         index = int.from_bytes(plain[5:7], "big")
         count = int.from_bytes(plain[7:9], "big")
-        if count < 1 or count > 64 or index >= count:
+        if count < 1 or count > MAX_CALL_VIDEO_PIECES or index >= count:
             return
         parts = self._video_parts.setdefault(frame_id, {})
         parts[index] = plain[9:]
@@ -1671,7 +1676,12 @@ class ChatEngine:
                 self.store.save_file_job(local_id, record)
         finally:
             if offer is not None:
-                await offer.close()
+                try:
+                    await offer.close()
+                finally:
+                    closer = getattr(offer.read_chunk, "close", None)
+                    if closer is not None:
+                        closer()
         size = max(int(record["meta"]["size"]), 1)
         self._progress(local_id, size, size)
         return str(record["history"])
@@ -1904,10 +1914,10 @@ class ChatEngine:
             nonlocal sent
 
             def read() -> bytes:
-                blob = (folder / str(index)).read_bytes()
-                if len(blob) != cipher_len(meta.size, meta.chunks, index):
-                    raise ProtocolError("加密缓存损坏")
-                return blob
+                try:
+                    return read_cipher_chunk(folder, meta, index)
+                except AttachmentError as exc:
+                    raise ProtocolError(exc.message) from exc
 
             ciphertext = await asyncio.to_thread(read)
             await self._send_blob_chunk(blob_id, index, ciphertext)
@@ -2236,12 +2246,12 @@ class ChatEngine:
             direct_ok = await self._download_direct(record, meta, local_id, media, partial)
             if media:
                 if not direct_ok:
-                    await self._download_to_cache(meta, local_id)
+                    await self._download_relay(meta, local_id, None)
                 packed = meta_to_dict(meta)
                 self.store.save_media_meta(blob_id, packed)
                 self.store.save_file_cache(blob_id, packed)
             elif not direct_ok:
-                await self._download_file(meta, partial, local_id)
+                await self._download_relay(meta, local_id, partial)
         except AttachmentError:
             if media:
                 shutil.rmtree(dest, ignore_errors=True)
@@ -2351,24 +2361,46 @@ class ChatEngine:
         meta = meta_from_dict(record["meta"])
         if record.get("sealed"):
             folder = resolve_rel(self.store.path, str(record["rel"]))
+            packed = folder / "chunks.bin"
+            packed_fd = os.open(packed, os.O_RDONLY) if packed.is_file() else -1
 
             def read_sealed(index: int) -> bytes:
-                blob = (folder / str(index)).read_bytes()
-                if len(blob) != cipher_len(meta.size, meta.chunks, index):
-                    raise ProtocolError("加密缓存损坏")
-                return blob
+                try:
+                    if packed_fd >= 0:
+                        from src.attachments import cipher_offset
+                        from src.fileio import pread
 
+                        expect = cipher_len(meta.size, meta.chunks, index)
+                        blob = pread(packed_fd, expect, cipher_offset(meta.size, meta.chunks, index))
+                        if len(blob) != expect:
+                            raise ProtocolError("加密缓存损坏")
+                        return blob
+                    return read_cipher_chunk(folder, meta, index)
+                except AttachmentError as exc:
+                    raise ProtocolError(exc.message) from exc
+
+            def close_sealed() -> None:
+                nonlocal packed_fd
+                if packed_fd >= 0:
+                    os.close(packed_fd)
+                    packed_fd = -1
+
+            read_sealed.close = close_sealed  # type: ignore[attr-defined]
             return read_sealed
         src = attachment_root(self.store.path) / str(record["rel"])
+        plain_fd = os.open(src, os.O_RDONLY)
 
         def read_plain(index: int) -> bytes:
-            fd = os.open(src, os.O_RDONLY)
-            try:
-                piece = read_plain_chunk(fd, meta, index)
-            finally:
-                os.close(fd)
+            piece = read_plain_chunk(plain_fd, meta, index)
             return encrypt_chunk(meta, index, piece)
 
+        def close_plain() -> None:
+            nonlocal plain_fd
+            if plain_fd >= 0:
+                os.close(plain_fd)
+                plain_fd = -1
+
+        read_plain.close = close_plain  # type: ignore[attr-defined]
         return read_plain
 
     async def _download_direct(
@@ -2388,10 +2420,11 @@ class ChatEngine:
             if folder.exists():
                 shutil.rmtree(folder)
             folder.mkdir(parents=True, exist_ok=True)
+            pack = CipherPack(folder, meta)
 
             def store_chunk(index: int, ciphertext: bytes) -> int:
                 piece = decrypt_chunk(meta, index, ciphertext)
-                (folder / str(index)).write_bytes(bytes(ciphertext))
+                pack.write(index, bytes(ciphertext))
                 return len(piece)
 
             async def write_chunk(index: int, ciphertext: bytes) -> None:
@@ -2421,7 +2454,7 @@ class ChatEngine:
                     total = 0
                     folder = attachment_root(self.store.path) / "cipher" / blob_id
                     for index in range(meta.chunks):
-                        ciphertext = (folder / str(index)).read_bytes()
+                        ciphertext = read_cipher_chunk(folder, meta, index)
                         piece = decrypt_chunk(meta, index, ciphertext)
                         digest.update(piece)
                         total += len(piece)
@@ -2446,8 +2479,25 @@ class ChatEngine:
                 partial.unlink(missing_ok=True)
             return False
         finally:
+            if media and "pack" in locals():
+                pack.close()
             if not media and "out" in locals() and out >= 0:
                 os.close(out)
+
+    async def _download_relay(self, meta: Any, local_id: str, dest: Path | None) -> None:
+        """直连没成时改走服务器。对方可能还在等直连，所以文件尚未出现时要再等一会儿。"""
+        deadline = time.monotonic() + 45
+        while True:
+            try:
+                if dest is None:
+                    await self._download_to_cache(meta, local_id)
+                else:
+                    await self._download_file(meta, dest, local_id)
+                return
+            except ProtocolError as exc:
+                if "尚未传完" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.25)
 
     async def _download_to_cache(self, meta: Any, local_id: str) -> None:
         """图片、视频和语音只把密文分片留在 cipher/。摘要在内存里按顺序核对。"""
@@ -2462,10 +2512,11 @@ class ChatEngine:
         got = 0
         lock = asyncio.Lock()
         blob_id = meta.file_id.hex()
+        pack = CipherPack(cache_dir, meta)
 
         def store_chunk(index: int, ciphertext: bytes) -> int:
             piece = decrypt_chunk(meta, index, ciphertext)
-            (cache_dir / str(index)).write_bytes(bytes(ciphertext))
+            pack.write(index, bytes(ciphertext))
             return len(piece)
 
         async def one(index: int) -> None:
@@ -2488,13 +2539,16 @@ class ChatEngine:
                 done = got
             self._progress(local_id, done, max(meta.size, 1))
 
-        await self._run_indexed(meta.chunks, one)
+        try:
+            await self._run_indexed(meta.chunks, one)
+        finally:
+            pack.close()
 
         def verify() -> None:
             digest = hashlib.sha256()
             total = 0
             for index in range(meta.chunks):
-                ciphertext = (cache_dir / str(index)).read_bytes()
+                ciphertext = read_cipher_chunk(cache_dir, meta, index)
                 piece = decrypt_chunk(meta, index, ciphertext)
                 digest.update(piece)
                 total += len(piece)
@@ -3097,10 +3151,10 @@ class ChatEngine:
         folder = self._media_folder(meta)
         chunks: list[bytes] = []
         for index in range(meta.chunks):
-            path = folder / str(index)
-            if not path.is_file():
-                raise ProtocolError("媒体密文缺失")
-            chunks.append(path.read_bytes())
+            try:
+                chunks.append(read_cipher_chunk(folder, meta, index))
+            except AttachmentError as exc:
+                raise ProtocolError("媒体密文缺失") from exc
         return open_bytes(meta, chunks)
 
     def save_attachment(

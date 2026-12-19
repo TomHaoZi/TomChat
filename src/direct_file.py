@@ -23,7 +23,8 @@ DATA_MAGIC = b"EFD1"
 ACK_MAGIC = b"EFA1"
 HELLO_MAGIC = b"EFH1"
 TOKEN_LEN = 16
-CONNECT_WAIT = 1.6
+CONNECT_WAIT = 12.0
+STALL_WAIT = 30.0
 UDP_WAIT = 1.8
 CHUNK_LIMIT = 8 * 1024 * 1024 + 64
 
@@ -89,6 +90,7 @@ class DirectFileOffer:
         self._udp_mapped = ""
         self.tcp_port = 0
         self.udp_port = 0
+        self._progress_at = time.monotonic()
 
     def info(self) -> dict:
         tcp = [f"{ip}:{self.tcp_port}" for ip in local_ipv4()] if self.tcp_port else []
@@ -119,8 +121,11 @@ class DirectFileOffer:
             self._drain_udp()
             if self.completed >= recipients:
                 return True
-            if self.active <= 0 and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if self.active <= 0 and now >= deadline:
                 return self.completed >= recipients
+            if self.active > 0 and now - self._progress_at >= STALL_WAIT:
+                return False
             await asyncio.sleep(0.02)
         return self.completed >= recipients
 
@@ -200,10 +205,18 @@ class DirectFileOffer:
                 or not hmac.compare_digest(hello[20:], self.token)
             ):
                 return
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+                except OSError:
+                    pass
             for index in range(self.chunks):
                 blob = await asyncio.to_thread(self.read_chunk, index)
                 writer.write(struct.pack("!II", index, len(blob)) + blob)
                 await writer.drain()
+                self._progress_at = time.monotonic()
             writer.write(struct.pack("!II", 0xFFFFFFFF, 0))
             await writer.drain()
             self.completed += 1
@@ -227,7 +240,7 @@ class DirectFileOffer:
             acked: set[int] = set()
             pending = list(range(self.chunks))
             last_send = 0.0
-            deadline = time.monotonic() + max(8.0, self.chunks * 0.4)
+            deadline = time.monotonic() + max(30.0, self.chunks * 0.05)
             while pending and time.monotonic() < deadline and not self._closed:
                 now = time.monotonic()
                 if now - last_send >= 0.05:
@@ -238,6 +251,7 @@ class DirectFileOffer:
                             sock.sendto(packet, peer)
                         except OSError:
                             return
+                        self._progress_at = time.monotonic()
                     last_send = now
                 self._collect_acks(acked)
                 pending = [index for index in pending if index not in acked]
@@ -281,7 +295,7 @@ async def receive_direct(
         try:
             await asyncio.wait_for(
                 _receive_tcp(parsed, file_id, token, chunks, write_chunk),
-                timeout=max(8.0, chunks * 0.5),
+                timeout=max(30.0, chunks * 0.05),
             )
             return
         except Exception as exc:
@@ -303,7 +317,7 @@ async def _receive_tcp(
     chunks: int,
     write_chunk: ChunkWriter,
 ) -> None:
-    reader, writer = await asyncio.wait_for(asyncio.open_connection(target[0], target[1]), timeout=0.45)
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(target[0], target[1]), timeout=2.0)
     try:
         writer.write(FILE_MAGIC + file_id + token)
         await writer.drain()
@@ -372,7 +386,7 @@ async def _receive_udp(
         if peer is None:
             raise OSError("直连没有打通")
         got: dict[int, bytes] = {}
-        end = time.monotonic() + max(8.0, chunks * 0.4)
+        end = time.monotonic() + max(30.0, chunks * 0.05)
         while len(got) < chunks and time.monotonic() < end:
             try:
                 sock.sendto(hello, peer)

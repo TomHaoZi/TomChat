@@ -30,12 +30,15 @@ def request_microphone() -> None:
         return
     try:
         from PySide6.QtCore import QMicrophonePermission
+
+        permission = QMicrophonePermission()
+        status = app.checkPermission(permission)
+        if status == Qt.PermissionStatus.Undetermined:
+            # PySide6 的 requestPermission 要三个参数：权限、接收对象、回调。
+            # 参数不对时不能让整个程序启动失败。
+            app.requestPermission(permission, app, lambda _status: None)
     except Exception:
         return
-    permission = QMicrophonePermission()
-    status = app.checkPermission(permission)
-    if status == Qt.PermissionStatus.Undetermined:
-        app.requestPermission(permission, lambda _status: None)
 
 
 def microphone_denied() -> bool:

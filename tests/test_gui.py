@@ -1008,6 +1008,8 @@ def test_voice_call_overlay_answers_and_hangs_up() -> None:
     assert window.call_overlay.status_label.text().startswith("00:1")
     assert window.call_overlay.secure_label.text() == "端到端加密"
     assert window.call_overlay.mute_button.text() == "静音"
+    assert window.call_overlay.share_button.isVisible()
+    assert window.call_overlay.share_button.text() == "共享屏幕"
     mark = len(worker.commands)
     window.call_overlay.mute_button.click()
     qt.processEvents()

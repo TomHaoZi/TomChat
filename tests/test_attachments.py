@@ -15,6 +15,7 @@ from src.attachments import (
     AttachmentError,
     chunk_aad,
     chunk_nonce,
+    read_cipher_chunk,
     decrypt_chunk,
     expected_chunks,
     export_cipher_pack,
@@ -114,7 +115,8 @@ def test_video_cache_roundtrip_hides_plaintext(tmp_path: Path) -> None:
     src.write_bytes(plain)
     meta = seal_path(src, tmp_path / "cache", "clip.mp4", "video/mp4")
     folder = tmp_path / "cache" / meta.file_id.hex()
-    stored = b"".join((folder / str(index)).read_bytes() for index in range(meta.chunks))
+    stored = (folder / "chunks.bin").read_bytes()
+    assert not (folder / "0").exists()
     assert marker not in stored
     assert meta.key not in stored
     opened = tmp_path / "play.mp4"
@@ -138,9 +140,10 @@ def test_video_cache_roundtrip_hides_plaintext(tmp_path: Path) -> None:
     record = parse_history_body(body)
     assert record is not None and record["store"] == "cipher"
     assert meta.key not in body.encode()
-    flipped = bytearray((folder / "0").read_bytes())
+    packed_path = folder / "chunks.bin"
+    flipped = bytearray(packed_path.read_bytes())
     flipped[0] ^= 0x5A
-    (folder / "0").write_bytes(bytes(flipped))
+    packed_path.write_bytes(bytes(flipped))
     try:
         materialize_plain(meta, folder, tmp_path / "bad.mp4")
     except AttachmentError as exc:
@@ -159,13 +162,13 @@ def test_stream_roundtrip_and_blob_frame_fits(tmp_path: Path) -> None:
     with dest.open("wb") as handle:
         handle.truncate(meta.size)
         for index in range(meta.chunks):
-            ciphertext = (tmp_path / "cipher" / meta.file_id.hex() / str(index)).read_bytes()
+            ciphertext = read_cipher_chunk(tmp_path / "cipher" / meta.file_id.hex(), meta, index)
             piece = decrypt_chunk(meta, index, ciphertext)
             handle.seek(index * FILE_PLAIN_CHUNK)
             handle.write(piece)
     assert hash_file(dest) == meta.sha256
     assert dest.read_bytes() == plain
-    first = (tmp_path / "cipher" / meta.file_id.hex() / "0").read_bytes()
+    first = read_cipher_chunk(tmp_path / "cipher" / meta.file_id.hex(), meta, 0)
     raw = pack_blob_frame("U", "a" * 32, meta.file_id.hex(), 0, first)
     assert len(raw) <= MAX_BLOB_FRAME
     parsed = unpack_blob_frame(raw)

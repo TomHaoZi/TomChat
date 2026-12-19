@@ -62,6 +62,7 @@ from src.gui.logic import (
 )
 from src.gui.theme import PALETTES, Palette, lerp_palette, stylesheet
 from src.gui.call_audio import CallCapture, CallPlayback
+from src.gui.call_screen import CallScreen
 from src.gui.call_video import CallCamera
 from src.gui.call_overlay import CallOverlay
 from src.gui.voice_bar import VoiceCapture, VoiceHoldBar
@@ -340,6 +341,7 @@ class MainWindow(QMainWindow):
         self._call_peer = ""
         self._call_capture = CallCapture()
         self._call_camera = CallCamera()
+        self._call_screen = CallScreen()
         self._call_playback = CallPlayback()
         self._arm_text_send = False
         self._capture = VoiceCapture()
@@ -795,6 +797,7 @@ class MainWindow(QMainWindow):
         self.call_overlay.rejectClicked.connect(lambda: self.worker.submit("call_reject"))
         self.call_overlay.hangupClicked.connect(lambda: self.worker.submit("call_hangup"))
         self.call_overlay.cameraClicked.connect(self._toggle_call_camera)
+        self.call_overlay.shareClicked.connect(self._toggle_call_share)
         self.chat.installEventFilter(self)
         self.chat_body.installEventFilter(self)
         self._show_page(0)
@@ -918,7 +921,11 @@ class MainWindow(QMainWindow):
     def _place_call_overlay(self) -> None:
         if not hasattr(self, "call_overlay"):
             return
-        self.call_overlay.setGeometry(self.chat.rect())
+        if self.call_overlay.sharing:
+            rect = self.chat.rect()
+            self.call_overlay.setGeometry(rect.x(), rect.y(), rect.width(), min(168, rect.height()))
+        else:
+            self.call_overlay.setGeometry(self.chat.rect())
         if self.call_overlay.isVisible():
             self.call_overlay.raise_()
 
@@ -3143,6 +3150,7 @@ class MainWindow(QMainWindow):
             self._start_call_media()
         elif phase != "active":
             self._stop_call_media()
+        self._place_call_overlay()
 
     def on_call_video(self, jpeg: object) -> None:
         if self._call_phase != "active" or not isinstance(jpeg, (bytes, bytearray)):
@@ -3150,6 +3158,8 @@ class MainWindow(QMainWindow):
         self.call_overlay.show_remote_jpeg(bytes(jpeg))
 
     def _toggle_call_camera(self) -> None:
+        if self._call_screen.sharing:
+            return
         if self.call_overlay.camera_off:
             self._call_camera.stop()
             return
@@ -3158,8 +3168,48 @@ class MainWindow(QMainWindow):
             if note:
                 self.show_toast(note, error=True)
 
+    def _toggle_call_share(self) -> None:
+        if self._call_phase != "active":
+            return
+        if self._call_screen.sharing:
+            self._stop_call_share()
+            return
+        self._call_camera.stop()
+        note = self._call_screen.start(self._on_screen_jpeg)
+        if note:
+            self.call_overlay.set_sharing(False)
+            self._place_call_overlay()
+            if self.call_overlay._media == "video" and not self.call_overlay.camera_off:
+                camera = self._call_camera.start(self._on_call_jpeg)
+                if camera:
+                    self.show_toast(camera, error=True)
+            self.show_toast(note, error=True)
+            return
+        self.call_overlay.set_sharing(True)
+        self._place_call_overlay()
+
+    def _stop_call_share(self) -> None:
+        self._call_screen.stop()
+        self.call_overlay.set_sharing(False)
+        self._place_call_overlay()
+        if (
+            self._call_phase == "active"
+            and self.call_overlay._media == "video"
+            and not self.call_overlay.camera_off
+        ):
+            note = self._call_camera.start(self._on_call_jpeg)
+            if note:
+                self.show_toast(note, error=True)
+
     def _on_call_jpeg(self, jpeg: bytes) -> None:
-        if self.call_overlay.camera_off or self._call_phase != "active":
+        if self.call_overlay.camera_off or self._call_phase != "active" or self._call_screen.sharing:
+            return
+        push = getattr(self.worker, "push_call_video", None)
+        if push is not None:
+            push(jpeg)
+
+    def _on_screen_jpeg(self, jpeg: bytes) -> None:
+        if self._call_phase != "active" or not self._call_screen.sharing:
             return
         push = getattr(self.worker, "push_call_video", None)
         if push is not None:
@@ -3197,6 +3247,8 @@ class MainWindow(QMainWindow):
         self._call_capture.stop()
         self._call_playback.stop()
         self._call_camera.stop()
+        self._call_screen.stop()
+        self.call_overlay.set_sharing(False)
 
     def _show_call_note(self, conv: str, body: str) -> None:
         if not body:

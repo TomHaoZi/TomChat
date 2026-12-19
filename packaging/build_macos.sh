@@ -40,5 +40,17 @@ rm -rf build dist
 pyinstaller --noconfirm --clean packaging/tomchat.spec
 
 mkdir -p dist/release
+# 启动后马上退出就是闪退。打进压缩包之前先确认窗口程序能站住。
+dist/TomChat.app/Contents/MacOS/TomChat --self-check
+dist/TomChat.app/Contents/MacOS/TomChat >/tmp/tomchat-launch.log 2>&1 &
+APP_PID=$!
+sleep 4
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+  echo "TomChat 启动后立刻退出" >&2
+  cat /tmp/tomchat-launch.log >&2 || true
+  exit 1
+fi
+kill "$APP_PID" 2>/dev/null || true
+wait "$APP_PID" 2>/dev/null || true
 ditto -c -k --keepParent dist/TomChat.app dist/release/TomChat-macOS.zip
 echo "macOS 安装包：dist/release/TomChat-macOS.zip"

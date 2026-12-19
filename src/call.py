@@ -27,6 +27,9 @@ CALLEE_TIMEOUT = 50
 CALL_OPS = frozenset({"invite", "accept", "reject", "cancel", "hangup", "busy", "candidates"})
 CALL_MEDIA = frozenset({"audio", "video"})
 MAX_CALL_PAYLOAD = 1400
+CALL_VIDEO_PIECE = 900
+MAX_CALL_VIDEO_BYTES = 140_000
+MAX_CALL_VIDEO_PIECES = 160
 
 
 @dataclass

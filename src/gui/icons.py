@@ -117,6 +117,11 @@ _PATHS: dict[str, str] = {
         '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/>'
         '<circle cx="12" cy="13.5" r="3.2"/>'
     ),
+    "screen": (
+        '<rect x="3" y="4" width="18" height="12" rx="2"/>'
+        '<path d="M8 20h8"/>'
+        '<path d="M12 16v4"/>'
+    ),
     "camera-off": (
         '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/>'
         '<circle cx="12" cy="13.5" r="3.2"/>'
