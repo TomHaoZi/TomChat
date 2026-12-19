@@ -1,34 +1,62 @@
-# 基于ECDH与AES-GCM的端到端加密聊天室
+# TomChat
 
-利用椭圆曲线Diffie-Hellman协商会话密钥，采用AES-GCM加密消息并校验完整性，结合数字签名认证身份，实现防窃听、防篡改的安全即时通讯。
+TomChat 是可以在 macOS 和 Windows 上直接下载使用的加密聊天软件。消息在自己的电脑上加密，树莓派服务器只转发密文。界面按微信桌面版来排：左边导航，中间会话，右边聊天。
 
-X25519 就是椭圆曲线 Diffie-Hellman；每条消息用 AES-256-GCM 加密并校验完整性；Ed25519 数字签名认证身份和预密钥。X3DH 和双棘轮是把这三句话做出来的方法，写在下面的原理里，不是项目的另一个名字。
+下面这段是新录的演示。首页播放动图，高清原片是 1920×1080。更细的逐步说明在 [docs/DEMO.md](docs/DEMO.md)。
 
-下面是桌面端高清演示：登录，打开会话，一边发消息，另一边收到并回复。仓库首页用动图直接播放；高清原片是 1920×1080 的 mp4，点开即可在 GitHub 上观看。逐步截图和说明在 [docs/DEMO.md](docs/DEMO.md)。
+[<img src="docs/media/tomchat-demo.gif" alt="TomChat 演示：登录、双方聊天、回复和联系人" width="960">](docs/media/tomchat-demo.mp4)
 
-[<img src="docs/media/tomchat-hd-demo.gif" alt="TomChat 高清演示：登录、发消息、收到回复" width="960">](docs/media/tomchat-hd-demo.mp4)
+[观看高清原片](docs/media/tomchat-demo.mp4)
 
-[观看高清原片](docs/media/tomchat-hd-demo.mp4)
+## 下载
 
-![回复回到发送方](docs/images/demo-reply.png)
+macOS 和 Windows 都有安装包，打开就能用，不必先装 Python。
+
+**[下载 TomChat](https://github.com/TomHaoZi/TomChat/releases/tag/desktop)**
+
+| 系统 | 文件 | 怎么打开 |
+| --- | --- | --- |
+| macOS | `TomChat-macOS.zip` | 解开后打开 `TomChat.app`。第一次若提示无法验证开发者，右键应用再选「打开」。 |
+| Windows | `TomChat-Windows.zip` | 解开后运行 `TomChat.exe`。若出现安全提示，选「更多信息」，再选「仍要运行」。 |
+
+完整步骤在 [docs/DOWNLOAD.md](docs/DOWNLOAD.md)。
+
+![登录页填写地址](docs/images/demo-login.png)
+
+## 怎么连上
+
+![局域网和穿透](docs/images/tunnel-path.png)
+
+| 你在哪里 | 登录框怎么填 |
+| --- | --- |
+| 和树莓派同一个局域网 | 地址 `192.168.0.8`，端口 `8765` |
+| 不在这个局域网 | 把当前穿透地址整段贴进去，例如 `https://……lhr.life` |
+
+这台树莓派没有可用的公网 IP，外面进不来，所以用 localhost.run 做免费穿透。树莓派主动连出去，外面的客户端再连这个穿透地址。穿透只转发已经加密的连接。
+
+免费穿透地址会更换。旧地址失效后，要重新读取当前地址。这台派现在把当前地址写在 `/home/study222/tomchat-public-url.txt`。怎样判断地址失效、这次为穿透改了哪些传输，写在 [docs/TUNNEL.md](docs/TUNNEL.md)。
+
+![不在局域网时改填穿透地址](docs/images/demo-connect.png)
 
 ## 演示里能看到什么
 
 | 步骤 | 画面 | 说明 |
 | --- | --- | --- |
-| 登录 | ![登录](docs/images/demo-login.png) | 填用户名和口令。同一局域网时地址是 `192.168.0.8`，端口 `8765`。 |
-| 打开会话 | ![打开会话](docs/images/demo-chat.png) | 左侧会话列表，右侧聊天。自己的消息靠右，对方的消息靠左。 |
-| 对方收到 | ![对方收到](docs/images/demo-received.png) | 发出去的句子出现在对方窗口。服务器只转发密文。 |
-| 回复 | ![回复](docs/images/demo-reply.png) | 对方的回复回到左侧气泡，会话列表的最后一句一起更新。 |
-| 联系人 | ![联系人](docs/images/demo-contacts.png) | 左侧导航切到联系人，可以找人并回到刚才的聊天。 |
+| 两边打开会话 | ![打开会话](docs/images/demo-chat.png) | 左右两个窗口停在同一段对话。自己的消息靠右，对方的消息靠左。 |
+| 对方收到 | ![对方收到](docs/images/demo-received.png) | 发出去的句子出现在对方窗口。 |
+| 回复 | ![回复](docs/images/demo-reply.png) | 回复回到左侧，会话列表的最后一句一起更新。 |
+| 联系人 | ![联系人](docs/images/demo-contacts.png) | 左侧导航切到联系人，可以看到对方在线。 |
 
 ## 目录
 
+- [下载](#下载)
+- [怎么连上](#怎么连上)
 - [演示里能看到什么](#演示里能看到什么)
 - [先用大白话讲清楚](#先用大白话讲清楚)
 - [界面长什么样](#界面长什么样)
 - [桌面上怎么找人、拉群、发文件](#桌面上怎么找人拉群发文件)
 - [五分钟跑起来](#五分钟跑起来)
+- [树莓派专用服务器和内网穿透](#树莓派专用服务器和内网穿透)
 - [系统是怎么分层的](#系统是怎么分层的)
 - [图片、视频和文件](#图片视频和文件)
 - [每个人手上有哪些钥匙](#每个人手上有哪些钥匙)
@@ -193,7 +221,7 @@ python3 -m src.gui --user carol --password password123 --host 127.0.0.1 --port 8
 
 不写 `--db` 时，源码运行的数据库是 `data/用户名.db`。登录窗默认连树莓派 `192.168.0.8:8765`；同一局域网不通时，再改走打包时写入的公网穿透地址。`--geometry` 是 `宽x高+横坐标+纵坐标`，方便同一块屏幕上并排看。
 
-macOS 和 Windows 的桌面安装包分别用下面两条命令生成。打出来的应用打开后就是 TomChat，数据写到系统的应用目录，服务器仍然是这台树莓派。
+给别人使用时，直接发 [下载页](https://github.com/TomHaoZi/TomChat/releases/tag/desktop)，不必让对方自己打包。下面两条命令是在本机重新生成安装包。打出来的应用打开后就是 TomChat，数据写到系统的应用目录，服务器仍然是这台树莓派。
 
 ```bash
 bash packaging/build_macos.sh
@@ -245,7 +273,7 @@ sudo bash scripts/pi/install-tunnel.sh
 
 `install.sh` 会建立 `tomchat` 用户，把服务装到 `/opt/tomchat`，数据放在 `/var/lib/tomchat`，并监听 `0.0.0.0:8765`。可用 `TOMCHAT_ROOT` 和 `TOMCHAT_DATA` 改路径。专用机会限制注册数量和频率，避免公网地址被扫到后把磁盘写满。装完会再跑 `harden.sh`：服务开机自启，进程退出后自动拉起，并禁止休眠。局域网地址要固定时，用 `scripts/pi/static-address.sh` 写成静态地址。当前这台派的固定地址是 `192.168.0.8`。
 
-`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。公网地址写在 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。免费隧道域名本身仍可能变化。这台派前面的路由器 WAN 地址是 `192.168.1.3`，出口却是另一层运营商地址，所以不能靠端口映射得到固定公网 IP。局域网能直连时用 `192.168.0.8`，不要走隧道。
+`install-tunnel.sh` 优先安装 `cloudflared` 快速隧道；如果 Cloudflare 限流，就改用 localhost.run。这台派现在走的是 localhost.run，Cloudflare 隧道没有启用。当前公网地址写在 `/home/study222/tomchat-public-url.txt`。仓库脚本若重新安装服务，会改写到 `/var/lib/tomchat/public-url.txt`。隧道重启拿到新域名后，这个文件会跟着更新。免费隧道域名本身仍可能变化，旧的 `lhr.life` 地址会失效。这台派前面的路由器 WAN 地址是 `192.168.1.3`，出口却是另一层运营商地址，所以不能靠端口映射得到固定公网 IP。局域网能直连时用 `192.168.0.8`，不要走隧道。外面的电脑把当前 `https://……lhr.life` 贴进登录框。更完整的说明在 [docs/TUNNEL.md](docs/TUNNEL.md)。
 
 Alice 和 Bob 的终端单聊要先通过好友申请。Alice 这边：
 

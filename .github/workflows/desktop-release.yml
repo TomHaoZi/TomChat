@@ -1,0 +1,56 @@
+name: 桌面安装包
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 打包 macOS
+        run: bash packaging/build_macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TomChat-macOS
+          path: dist/release/TomChat-macOS.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 打包 Windows
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TomChat-Windows
+          path: dist/release/TomChat-Windows.zip
+
+  release:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: 发布到下载页
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view desktop --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create desktop --repo "$GITHUB_REPOSITORY" --title "TomChat 桌面安装包" --notes "macOS 下载 TomChat-macOS.zip，Windows 下载 TomChat-Windows.zip。用法见仓库说明。"
+          fi
+          gh release upload desktop --repo "$GITHUB_REPOSITORY" --clobber packages/TomChat-macOS.zip packages/TomChat-Windows.zip
