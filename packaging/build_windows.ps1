@@ -1,4 +1,4 @@
-# 在 Windows 上打出可直接安装的 TomChat-Setup.exe，并保留免安装压缩包。
+﻿# 在 Windows 上打出可直接安装的 TomChat-Setup.exe，并保留免安装压缩包。
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root

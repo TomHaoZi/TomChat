@@ -35,7 +35,7 @@ jobs:
         run: choco install innosetup --yes --no-progress
       - name: 打包 Windows
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+        run: pwsh -File packaging\build_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: TomChat-Windows

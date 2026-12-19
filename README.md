@@ -228,7 +228,7 @@ bash packaging/build_macos.sh
 ```
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+pwsh -File packaging\build_windows.ps1
 ```
 
 macOS 得到 `dist/release/TomChat-macOS.zip`，解开后打开 `TomChat.app`。Windows 得到 `dist/release/TomChat-Setup.exe`，双击安装后直接打开。免安装压缩包是 `TomChat-Windows.zip`。
