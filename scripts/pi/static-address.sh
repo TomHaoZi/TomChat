@@ -30,6 +30,22 @@ if [[ -z "$CONN" ]]; then
   exit 1
 fi
 
+OLD_METHOD="$(nmcli -g ipv4.method connection show "$CONN")"
+OLD_ADDR="$(nmcli -g ipv4.addresses connection show "$CONN")"
+OLD_GATEWAY="$(nmcli -g ipv4.gateway connection show "$CONN")"
+OLD_DNS="$(nmcli -g ipv4.dns connection show "$CONN")"
+OLD_AUTO="$(nmcli -g connection.autoconnect connection show "$CONN")"
+
+restore_connection() {
+  nmcli connection modify "$CONN" \
+    ipv4.method "$OLD_METHOD" \
+    ipv4.addresses "$OLD_ADDR" \
+    ipv4.gateway "$OLD_GATEWAY" \
+    ipv4.dns "$OLD_DNS" \
+    connection.autoconnect "$OLD_AUTO" || true
+  nmcli connection up "$CONN" || true
+}
+
 nmcli connection modify "$CONN" \
   ipv4.method manual \
   ipv4.addresses "${ADDR}/${PREFIX}" \
@@ -38,8 +54,11 @@ nmcli connection modify "$CONN" \
   ipv4.ignore-auto-dns yes \
   connection.autoconnect yes
 
-# 先把新地址加到网卡上，旧连接暂时不断，方便确认。
-nmcli connection up "$CONN"
+if ! nmcli connection up "$CONN"; then
+  echo "新地址没能启用，已恢复原来的网络配置。" >&2
+  restore_connection
+  exit 1
+fi
 echo "固定地址已设为 ${ADDR}/${PREFIX}，网关 ${GATEWAY}"
 ip -4 addr show
 ip route

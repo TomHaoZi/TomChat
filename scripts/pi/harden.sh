@@ -58,8 +58,12 @@ Restart=always
 RestartSec=1
 EOF
 
+unit_installed() {
+  systemctl list-unit-files --no-legend "$1" 2>/dev/null | grep -q "^$1"
+}
+
 for unit in tomchat-lhr.service tomchat-tunnel.service tomchat-tunnel-url.service; do
-  if systemctl list-unit-files "$unit" >/dev/null 2>&1; then
+  if unit_installed "$unit" && systemctl is-enabled --quiet "$unit"; then
     mkdir -p "/etc/systemd/system/${unit}.d"
     cat > "/etc/systemd/system/${unit}.d/restart.conf" << 'EOF'
 [Unit]
@@ -72,23 +76,20 @@ EOF
   fi
 done
 
-if systemctl list-unit-files avahi-daemon.service >/dev/null 2>&1; then
+if unit_installed avahi-daemon.service; then
   systemctl enable --now avahi-daemon.service || true
 fi
 
 systemctl enable ssh.service tomchat.service
-if systemctl list-unit-files tomchat-lhr.service >/dev/null 2>&1; then
-  systemctl enable tomchat-lhr.service
-fi
-if systemctl list-unit-files tomchat-tunnel.service >/dev/null 2>&1; then
-  systemctl enable tomchat-tunnel.service
-fi
 
 systemctl daemon-reload
 systemctl restart tomchat.service
-if systemctl is-enabled tomchat-lhr.service >/dev/null 2>&1; then
-  systemctl restart tomchat-lhr.service
-fi
+# 只拉起当前已经启用的穿透，避免把已经换掉的旧隧道重新打开。
+for unit in tomchat-lhr.service tomchat-tunnel.service tomchat-tunnel-url.service; do
+  if unit_installed "$unit" && systemctl is-enabled --quiet "$unit"; then
+    systemctl restart "$unit"
+  fi
+done
 
 echo "已设置开机自启。主机名：${HOSTNAME_SHORT}"
 systemctl is-enabled tomchat.service ssh.service

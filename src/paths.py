@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -25,12 +26,26 @@ def app_data_dir() -> Path:
     else:
         path = Path.home() / ".local" / "share" / "TomChat"
     path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        path.chmod(0o700)
     return path
 
 
 def user_db_path(username: str) -> str:
     safe = "".join(ch for ch in username.strip() if ch.isalnum() or ch == "_") or "user"
-    return str(app_data_dir() / f"{safe}.db")
+    if frozen():
+        digest = hashlib.sha256(username.strip().encode("utf-8")).hexdigest()[:10]
+        name = f"{safe.lower()}-{digest}.db"
+    else:
+        name = f"{safe}.db"
+    path = app_data_dir() / name
+    if path.exists() and os.name == "posix":
+        path.chmod(0o600)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.exists():
+                sidecar.chmod(0o600)
+    return str(path)
 
 
 def resource_path(*parts: str) -> Path:

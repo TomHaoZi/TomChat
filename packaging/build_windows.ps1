@@ -17,8 +17,13 @@ $env:QT_QPA_PLATFORM = "offscreen"
 & $VenvPython packaging\make_icon.py packaging\icon.png
 & $VenvPython -c "from PIL import Image; Image.open('packaging/icon.png').save('packaging/TomChat.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 
+$PublicUriPath = Join-Path $Root "packaging\public-uri.txt"
 if ($env:TOMCHAT_PUBLIC_URI) {
-  Set-Content -Path packaging\public-uri.txt -Value $env:TOMCHAT_PUBLIC_URI -Encoding utf8
+  $Utf8 = New-Object System.Text.UTF8Encoding $false
+  [System.IO.File]::WriteAllText($PublicUriPath, $env:TOMCHAT_PUBLIC_URI.Trim() + "`n", $Utf8)
+} else {
+  $Utf8 = New-Object System.Text.UTF8Encoding $false
+  [System.IO.File]::WriteAllText($PublicUriPath, "", $Utf8)
 }
 
 if (Test-Path build) { Remove-Item -Recurse -Force build }

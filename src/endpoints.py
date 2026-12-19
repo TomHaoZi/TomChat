@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+from urllib.parse import urlparse
 
 from src.paths import resource_path
-from src.transport import websocket_uri
+from src.transport import uri_host_port, websocket_uri
 
 PI_HOST = "192.168.0.8"
 PI_PORT = 8765
@@ -17,7 +18,7 @@ def bundled_public_uri() -> str:
         return websocket_uri(env)
     path = resource_path("packaging", "public-uri.txt")
     if path.is_file():
-        text = path.read_text(encoding="utf-8").strip()
+        text = path.read_text(encoding="utf-8-sig").strip()
         if text:
             return websocket_uri(text)
     return ""
@@ -31,15 +32,24 @@ def default_port() -> int:
     return PI_PORT
 
 
+def _endpoint(host: str, port: int) -> tuple[str, int]:
+    uri = websocket_uri(host or PI_HOST, port)
+    name, used_port = uri_host_port(uri)
+    return name.lower(), used_port
+
+
 def is_pi_target(host: str, port: int = PI_PORT) -> bool:
-    raw = (host or "").strip().lower()
-    if not raw or raw in {PI_HOST, f"{PI_HOST}:{PI_PORT}", "tomchat", "tomchat.local", "raspberrypi", "raspberrypi.local"}:
+    raw = (host or "").strip()
+    if not raw:
         return True
-    public = bundled_public_uri().lower()
-    if public and (raw == public or raw.removeprefix("wss://").removeprefix("https://") in public):
+    name, used_port = _endpoint(raw, port)
+    if name in {PI_HOST, "tomchat", "tomchat.local", "raspberrypi", "raspberrypi.local"} and used_port == PI_PORT:
         return True
-    uri = websocket_uri(host or PI_HOST, port).lower()
-    return uri.startswith(f"ws://{PI_HOST}") or (bool(public) and uri == public)
+    public = bundled_public_uri()
+    if not public:
+        return False
+    public_host = (urlparse(public).hostname or "").lower()
+    return bool(public_host) and name == public_host
 
 
 def connection_uris(host: str, port: int = PI_PORT) -> list[str]:

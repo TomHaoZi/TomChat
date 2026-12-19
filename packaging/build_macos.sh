@@ -32,6 +32,8 @@ iconutil -c icns "$ICONSET" -o packaging/TomChat.icns
 
 if [[ -n "${TOMCHAT_PUBLIC_URI:-}" ]]; then
   printf '%s\n' "$TOMCHAT_PUBLIC_URI" > packaging/public-uri.txt
+else
+  : > packaging/public-uri.txt
 fi
 
 rm -rf build dist
