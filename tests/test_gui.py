@@ -25,6 +25,7 @@ class FakeWorker(QObject):
     fatalError = Signal(str)
     callState = Signal(object)
     callAudio = Signal(object)
+    callVideo = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -35,6 +36,9 @@ class FakeWorker(QObject):
 
     def push_call_audio(self, pcm: bytes) -> None:
         self.commands.append(("push_call_audio", {"pcm": pcm}))
+
+    def push_call_video(self, jpeg: bytes) -> None:
+        self.commands.append(("push_call_video", {"jpeg": jpeg}))
 
     def stop_async(self) -> None:
         pass
@@ -698,7 +702,7 @@ def test_moment_cards_stay_in_a_centered_column() -> None:
                 "body": "今天把实验记录写完了。" * 12,
                 "image": _jpeg_b64(),
                 "likes": ["bob"],
-                "comments": [{"author": "bob", "display_name": "bob", "body": "看到了"}],
+                "comments": [{"id": "c1", "author": "bob", "display_name": "bob", "body": "看到了"}],
                 "created": time.time(),
                 "mine": True,
                 "visibility": "friends",
@@ -719,6 +723,71 @@ def test_moment_cards_stay_in_a_centered_column() -> None:
     assert pix is not None and not pix.isNull()
     assert pix.width() <= 360
     assert edit.width() <= column.width()
+    like = window.moment_board.findChild(QWidget, "like-m1")
+    reply = window.moment_board.findChild(QWidget, "reply-m1")
+    assert like is not None and like.toolTip() == "赞"
+    assert reply is not None and reply.toolTip() == "评论"
+    window.hide()
+    qt.processEvents()
+
+
+def test_moment_reply_and_update_bar() -> None:
+    from PySide6.QtWidgets import QLineEdit, QPushButton, QWidget
+
+    qt = app()
+    worker = FakeWorker()
+    window = MainWindow(worker, snapshot())
+    window.resize(1180, 760)
+    window.show()
+    window._show_page(2)
+    window.moment_board.set_moments(
+        [
+            {
+                "id": "m1",
+                "author": "alice",
+                "display_name": "爱丽丝",
+                "body": "今天的朋友圈",
+                "likes": ["bob"],
+                "comments": [{"id": "c1", "author": "bob", "display_name": "bob", "body": "看到了"}],
+                "created": time.time(),
+                "mine": True,
+                "visibility": "friends",
+            }
+        ]
+    )
+    qt.processEvents()
+    window.moment_board.findChild(QWidget, "reply-m1").click()
+    edit = window.moment_board.findChild(QLineEdit)
+    assert edit is not None
+    assert edit.placeholderText() == "评论"
+    reply_buttons = [
+        widget
+        for widget in window.moment_board.findChildren(QWidget)
+        if widget.toolTip() == "回复 bob"
+    ]
+    assert reply_buttons
+    reply_buttons[0].click()
+    assert edit is not None
+    assert edit.placeholderText() == "回复 bob"
+    edit.setText("收到")
+    window.moment_board.findChild(QWidget, "comment-m1").click()
+    assert ("moment_comment", {"id": "m1", "body": "收到", "reply_to": "c1"}) in worker.commands
+
+    window.self_avatar.clicked.emit()
+    qt.processEvents()
+    assert window._page == 4
+    assert any(button.text() == "检查更新" for button in window.findChildren(QPushButton))
+    assert any(button.text() == "更换头像" for button in window.findChildren(QPushButton))
+
+    window._show_update_result(
+        {"version": "1.2.0", "notes": "测试更新", "name": "TomChat-macOS.zip", "sha256": "a" * 64},
+        "",
+        False,
+    )
+    qt.processEvents()
+    assert window.update_bar.isVisible()
+    assert "1.2.0" in window.update_label.text()
+    assert window.update_button.text() == "立即更新"
     window.hide()
     qt.processEvents()
 

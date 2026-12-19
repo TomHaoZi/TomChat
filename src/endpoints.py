@@ -6,7 +6,7 @@ import os
 import socket
 from urllib.parse import urlparse
 
-from src.discovery import public_websocket_uris, remember_public_url
+from src.discovery import known_public_urls, public_websocket_uris, remember_public_url
 from src.paths import resource_path
 from src.transport import uri_host_port, websocket_uri
 
@@ -68,7 +68,7 @@ def connection_uris(host: str, port: int = PI_PORT) -> list[str]:
     return ordered
 
 
-def lan_reachable(timeout: float = 0.6) -> bool:
+def lan_reachable(timeout: float = 0.2) -> bool:
     try:
         with socket.create_connection((PI_HOST, PI_PORT), timeout=timeout):
             return True
@@ -76,13 +76,13 @@ def lan_reachable(timeout: float = 0.6) -> bool:
         return False
 
 
-def resolve_connection_uris(host: str, port: int = PI_PORT) -> list[str]:
-    """登录和重连时重新查找当前公网地址。局域网不通时先走公网。"""
+def resolve_connection_uris(host: str, port: int = PI_PORT, *, refresh: bool = False) -> list[str]:
+    """登录先用本机已知地址。只有都连不上时，才上网刷新公网地址。"""
     primary = websocket_uri(host or PI_HOST, port)
     if not is_pi_target(host, port):
         return [primary]
     lan = websocket_uri(PI_HOST, PI_PORT)
-    public = public_websocket_uris()
+    public = public_websocket_uris() if refresh else public_websocket_uris(known_public_urls())
     bundled = bundled_public_uri()
     ordered: list[str] = []
     lan_up = lan_reachable()

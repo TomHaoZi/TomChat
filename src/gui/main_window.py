@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,6 +25,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -60,6 +62,7 @@ from src.gui.logic import (
 )
 from src.gui.theme import PALETTES, Palette, lerp_palette, stylesheet
 from src.gui.call_audio import CallCapture, CallPlayback
+from src.gui.call_video import CallCamera
 from src.gui.call_overlay import CallOverlay
 from src.gui.voice_bar import VoiceCapture, VoiceHoldBar
 from src.voice import (
@@ -304,6 +307,9 @@ class FilePreviewBar(QWidget):
 
 
 class MainWindow(QMainWindow):
+    updateChecked = Signal(object, str, bool)
+    updateFinished = Signal(str)
+
     def __init__(self, worker: EngineWorker, initial: dict[str, Any]) -> None:
         super().__init__()
         self.worker = worker
@@ -333,6 +339,7 @@ class MainWindow(QMainWindow):
         self._call_phase = "idle"
         self._call_peer = ""
         self._call_capture = CallCapture()
+        self._call_camera = CallCamera()
         self._call_playback = CallPlayback()
         self._arm_text_send = False
         self._capture = VoiceCapture()
@@ -374,6 +381,24 @@ class MainWindow(QMainWindow):
         outer.setSpacing(0)
         self.banner = ConnectionBanner()
         outer.addWidget(self.banner)
+        self.update_bar = QWidget()
+        self.update_bar.setObjectName("updateBar")
+        self.update_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        update_row = QHBoxLayout(self.update_bar)
+        update_row.setContentsMargins(16, 8, 16, 8)
+        self.update_label = QLabel("")
+        self.update_label.setWordWrap(True)
+        self.update_button = QPushButton("立即更新")
+        self.update_button.setObjectName("primary")
+        self.update_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_button.clicked.connect(self.install_update)
+        update_row.addWidget(self.update_label, 1)
+        update_row.addWidget(self.update_button)
+        self.update_bar.hide()
+        outer.addWidget(self.update_bar)
+        self._pending_update: dict | None = None
+        self.updateChecked.connect(self._show_update_result)
+        self.updateFinished.connect(self._finish_update)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -392,6 +417,9 @@ class MainWindow(QMainWindow):
         nav_layout.setSpacing(8)
         self.self_avatar = AvatarWidget(36)
         self.self_avatar.set_person(self.username, online=True)
+        self.self_avatar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.self_avatar.setToolTip("更换头像和资料")
+        self.self_avatar.clicked.connect(lambda: self._show_page(4))
         nav_layout.addWidget(self.self_avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
         nav_layout.addSpacing(10)
         self.nav_chat = NavButton("chat")
@@ -620,6 +648,12 @@ class MainWindow(QMainWindow):
         self.call_button.clicked.connect(self._dial_call)
         self.call_button.hide()
         header_layout.addWidget(self.call_button)
+        self.video_button = IconButton("camera", 36, 18)
+        self.video_button.setObjectName("videoCallButton")
+        self.video_button.setToolTip("视频通话")
+        self.video_button.clicked.connect(self._dial_video)
+        self.video_button.hide()
+        header_layout.addWidget(self.video_button)
         self.more_button = IconButton("more", 36, 18)
         self.more_button.setToolTip("更多")
         self.more_button.clicked.connect(self._more_menu)
@@ -709,7 +743,9 @@ class MainWindow(QMainWindow):
             lambda moment_id: self.worker.submit("moment_like", id=moment_id)
         )
         self.moment_board.commentClicked.connect(
-            lambda moment_id, body: self.worker.submit("moment_comment", id=moment_id, body=body)
+            lambda moment_id, body, reply_to: self.worker.submit(
+                "moment_comment", id=moment_id, body=body, reply_to=reply_to
+            )
         )
         self.moment_board.deleteClicked.connect(
             lambda moment_id: self.worker.submit("moment_delete", id=moment_id)
@@ -758,6 +794,7 @@ class MainWindow(QMainWindow):
         self.call_overlay.acceptClicked.connect(lambda: self.worker.submit("call_accept"))
         self.call_overlay.rejectClicked.connect(lambda: self.worker.submit("call_reject"))
         self.call_overlay.hangupClicked.connect(lambda: self.worker.submit("call_hangup"))
+        self.call_overlay.cameraClicked.connect(self._toggle_call_camera)
         self.chat.installEventFilter(self)
         self.chat_body.installEventFilter(self)
         self._show_page(0)
@@ -772,6 +809,9 @@ class MainWindow(QMainWindow):
         profile.setSpacing(12)
         menu_avatar = AvatarWidget(54)
         menu_avatar.set_person(self.username, online=True)
+        menu_avatar.setCursor(Qt.CursorShape.PointingHandCursor)
+        menu_avatar.setToolTip("更换头像和资料")
+        menu_avatar.clicked.connect(lambda: self._show_page(4))
         self.menu_avatar = menu_avatar
         text = QVBoxLayout()
         text.setSpacing(0)
@@ -824,6 +864,22 @@ class MainWindow(QMainWindow):
             lambda privacy: self.worker.submit("privacy_set", **dict(privacy))
         )
         layout.addWidget(self.profile_settings)
+        from src.version import APP_VERSION
+
+        version_row = QHBoxLayout()
+        version_row.setContentsMargins(16, 8, 16, 4)
+        self.version_label = QLabel(f"当前版本 {APP_VERSION}")
+        check_update = QPushButton("检查更新")
+        check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        check_update.clicked.connect(lambda: self.check_update(manual=True))
+        version_row.addWidget(self.version_label, 1)
+        version_row.addWidget(check_update)
+        layout.addLayout(version_row)
+        self.update_status = QLabel("")
+        self.update_status.setObjectName("caption")
+        self.update_status.setWordWrap(True)
+        self.update_status.setContentsMargins(16, 0, 16, 4)
+        layout.addWidget(self.update_status)
         about = QLabel("TomChat\n基于 ECDH 与 AES-GCM 的端到端加密聊天室")
         about.setObjectName("caption")
         about.setWordWrap(True)
@@ -878,6 +934,7 @@ class MainWindow(QMainWindow):
         self.worker.fileProgress.connect(self.on_file_progress)
         self.worker.callState.connect(self.on_call_state)
         self.worker.callAudio.connect(self.on_call_audio)
+        self.worker.callVideo.connect(self.on_call_video)
 
     def apply_theme(self, theme: str, *, persist: bool = True, animate: bool = True) -> None:
         if theme not in PALETTES:
@@ -947,6 +1004,7 @@ class MainWindow(QMainWindow):
             self.attach_button,
             self.more_button,
             self.call_button,
+            self.video_button,
             self.back_button,
             self.compose_button,
             self.menu_button,
@@ -968,6 +1026,7 @@ class MainWindow(QMainWindow):
             nav.apply_nav(palette.accent, palette.text, rail_muted, rail_hover, palette.unread)
             nav.set_active(active)
         self.profile_settings.apply_palette(palette.accent, palette.accent_text)
+        self.moment_board.apply_palette(palette.text_secondary, palette.bg_hover)
         for name, button in self.theme_buttons.items():
             chosen = name == self.theme or palette.name == name
             color = palette.accent if chosen else palette.text
@@ -1347,6 +1406,7 @@ class MainWindow(QMainWindow):
             self.info_button.setEnabled(False)
             self.info_button.hide()
             self.call_button.hide()
+            self.video_button.hide()
             self.composer_bar.hide()
             self.invite_bar.hide()
             return
@@ -1358,6 +1418,7 @@ class MainWindow(QMainWindow):
         self.info_button.setEnabled(conv.startswith("dm:"))
         self.info_button.hide()
         self.call_button.setVisible(conv.startswith("dm:"))
+        self.video_button.setVisible(conv.startswith("dm:"))
         if conv.startswith("dm:"):
             peer = self._dm_peer(conv)
             online = peer in set(self.snapshot_data.get("online", []))
@@ -3044,7 +3105,10 @@ class MainWindow(QMainWindow):
             return self.conv_title(latest)
         return peer
 
-    def _dial_call(self) -> None:
+    def _dial_video(self) -> None:
+        self._dial_call(video=True)
+
+    def _dial_call(self, video: bool = False) -> None:
         conv = self.current_conv or ""
         if not conv.startswith("dm:"):
             return
@@ -3058,7 +3122,7 @@ class MainWindow(QMainWindow):
         if self._voice_active:
             self._cancel_voice()
         self._stop_voice_playback()
-        self.worker.submit("call_invite", peer=peer)
+        self.worker.submit("call_invite", peer=peer, video=video)
 
     def on_call_state(self, state: object) -> None:
         if not isinstance(state, dict):
@@ -3075,6 +3139,27 @@ class MainWindow(QMainWindow):
             self._start_call_media()
         elif phase != "active":
             self._stop_call_media()
+
+    def on_call_video(self, jpeg: object) -> None:
+        if self._call_phase != "active" or not isinstance(jpeg, (bytes, bytearray)):
+            return
+        self.call_overlay.show_remote_jpeg(bytes(jpeg))
+
+    def _toggle_call_camera(self) -> None:
+        if self.call_overlay.camera_off:
+            self._call_camera.stop()
+            return
+        if self._call_phase == "active":
+            note = self._call_camera.start(self._on_call_jpeg)
+            if note:
+                self.show_toast(note, error=True)
+
+    def _on_call_jpeg(self, jpeg: bytes) -> None:
+        if self.call_overlay.camera_off or self._call_phase != "active":
+            return
+        push = getattr(self.worker, "push_call_video", None)
+        if push is not None:
+            push(jpeg)
 
     def on_call_audio(self, pcm: object) -> None:
         if self._call_phase != "active" or not isinstance(pcm, (bytes, bytearray)):
@@ -3099,10 +3184,15 @@ class MainWindow(QMainWindow):
             notes.append(speaker)
         if notes:
             self.show_toast("，".join(notes), error=True)
+        if self.call_overlay._media == "video":
+            camera = self._call_camera.start(self._on_call_jpeg)
+            if camera:
+                self.show_toast(camera, error=True)
 
     def _stop_call_media(self) -> None:
         self._call_capture.stop()
         self._call_playback.stop()
+        self._call_camera.stop()
 
     def _show_call_note(self, conv: str, body: str) -> None:
         if not body:
@@ -3120,6 +3210,68 @@ class MainWindow(QMainWindow):
             self.unread[conv] = self.unread.get(conv, 0) + 1
             self.worker.submit("mark_read", unread=self.unread)
             self.rebuild_conversations()
+
+    def check_update(self, manual: bool = False) -> None:
+        if manual and hasattr(self, "update_status"):
+            self.update_status.setText("正在检查更新…")
+
+        def work() -> None:
+            from src.update import available_update
+
+            try:
+                found = available_update()
+                error = ""
+            except Exception as exc:
+                found = None
+                error = str(exc)
+            self.updateChecked.emit(found, error, manual)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_update_result(self, found: object, error: str, manual: bool) -> None:
+        if error:
+            if manual and hasattr(self, "update_status"):
+                self.update_status.setText("暂时检查不到更新")
+            return
+        if not isinstance(found, dict):
+            if manual and hasattr(self, "update_status"):
+                self.update_status.setText("已经是最新版本")
+            return
+        self._pending_update = found
+        text = f"发现新版本 {found.get('version')}。{found.get('notes') or ''}".strip()
+        self.update_label.setText(text)
+        self.update_bar.show()
+        if hasattr(self, "update_status"):
+            self.update_status.setText(text)
+
+    def install_update(self) -> None:
+        update = self._pending_update
+        if not update:
+            return
+        self.update_button.setEnabled(False)
+        self.update_label.setText("正在下载更新…")
+
+        def work() -> None:
+            from src.update import apply_update, download_package
+
+            try:
+                dest = Path(tempfile.gettempdir()) / str(update["name"])
+                download_package(update, dest)
+                apply_update(dest)
+                error = ""
+            except Exception as exc:
+                error = str(exc) or "更新失败"
+            self.updateFinished.emit(error)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_update(self, error: str) -> None:
+        if error:
+            self.update_button.setEnabled(True)
+            self.update_label.setText(error)
+            return
+        self.update_label.setText("更新已开始，软件即将重新打开")
+        QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._cancel_voice()

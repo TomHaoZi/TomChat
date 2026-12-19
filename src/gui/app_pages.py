@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.gui.widgets import AVATAR_COLORS, AvatarWidget
+from src.gui.widgets import AVATAR_COLORS, AvatarWidget, IconButton
 from src.social import POST_VISIBILITIES
 
 
@@ -566,14 +566,28 @@ class MomentComposer(QWidget):
         self._clear_image()
 
 
+class _CommentLine(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
 class MomentBoard(QWidget):
     likeClicked = Signal(str)
-    commentClicked = Signal(str, str)
+    commentClicked = Signal(str, str, str)
     deleteClicked = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("chat")
+        self._reply: dict[str, tuple[str, str]] = {}
+        self._icon = "#8A8A8A"
+        self._liked_color = "#FA5151"
+        self._hover = "#F2F2F2"
+        self._boxes: dict[str, QLineEdit] = {}
         self._host = QWidget()
         host = QHBoxLayout(self._host)
         host.setContentsMargins(16, 18, 16, 28)
@@ -603,6 +617,15 @@ class MomentBoard(QWidget):
         outer.addWidget(_scroll(self._host), 1)
         self._moments: list[dict[str, Any]] | None = None
         self.set_moments([])
+
+    def apply_palette(self, muted: str, hover: str, liked: str = "#FA5151") -> None:
+        self._icon = muted
+        self._hover = hover
+        self._liked_color = liked
+        if self._moments is not None:
+            moments = list(self._moments)
+            self._moments = None
+            self.set_moments(moments)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -673,52 +696,125 @@ class MomentBoard(QWidget):
             waiting.setObjectName("caption")
             layout.addWidget(waiting)
         likes = list(item.get("likes") or [])
-        like = _button(("已赞" if item.get("liked") else "赞") + f" {len(likes)}")
+        liked = bool(item.get("liked"))
+        like = IconButton("thumb-fill" if liked else "thumb", 32, 18)
         like.setObjectName(f"like-{moment_id}")
+        like.setToolTip("取消赞" if liked else "赞")
+        like.apply_colors(self._liked_color if liked else self._icon, self._hover)
         like.clicked.connect(lambda _checked=False, mid=moment_id: self.likeClicked.emit(mid))
+        reply = IconButton("chat", 32, 18)
+        reply.setObjectName(f"reply-{moment_id}")
+        reply.setToolTip("评论")
+        reply.apply_colors(self._icon, self._hover)
         actions = QHBoxLayout()
+        actions.addStretch(1)
+        if likes:
+            count = QLabel(str(len(likes)))
+            count.setObjectName("caption")
+            actions.addWidget(count)
         actions.addWidget(like)
+        actions.addWidget(reply)
         if item.get("mine"):
-            delete = _button("删除", "quiet")
+            delete = IconButton("trash", 32, 16)
             delete.setObjectName(f"delete-{moment_id}")
+            delete.setToolTip("删除")
+            delete.apply_colors(self._icon, self._hover)
             delete.clicked.connect(lambda _checked=False, mid=moment_id: self.deleteClicked.emit(mid))
             actions.addWidget(delete)
-        actions.addStretch(1)
         layout.addLayout(actions)
         comments = list(item.get("comments") or [])
-        if comments:
+        people = list(item.get("like_people") or [])
+        if comments or people:
             talk = QFrame()
             talk.setObjectName("momentTalk")
             talk_layout = QVBoxLayout(talk)
             talk_layout.setContentsMargins(10, 8, 10, 8)
             talk_layout.setSpacing(4)
+            if people:
+                names = "、".join(
+                    str(person.get("display_name") or person.get("username") or "")
+                    for person in people
+                )
+                liked_line = QLabel(names)
+                liked_line.setWordWrap(True)
+                liked_line.setObjectName("link")
+                liked_line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                talk_layout.addWidget(liked_line)
+            elif likes:
+                liked_line = QLabel("、".join(str(name) for name in likes))
+                liked_line.setWordWrap(True)
+                liked_line.setObjectName("link")
+                talk_layout.addWidget(liked_line)
             for comment in comments:
-                line = QLabel(f"{comment.get('display_name') or comment.get('author')}：{comment.get('body')}")
+                who = str(comment.get("display_name") or comment.get("author") or "")
+                reply_name = str(comment.get("reply_name") or "")
+                body_text = str(comment.get("body") or "")
+                shown = f"{who} 回复 {reply_name}：{body_text}" if reply_name else f"{who}：{body_text}"
+                row = QHBoxLayout()
+                row.setSpacing(4)
+                line = _CommentLine(shown)
                 line.setWordWrap(True)
                 line.setObjectName("secondary")
+                line.setCursor(Qt.CursorShape.PointingHandCursor)
                 line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                talk_layout.addWidget(line)
+                comment_id = str(comment.get("id") or "")
+                line.clicked.connect(
+                    lambda mid=moment_id, cid=comment_id, name=who: self._begin_reply(mid, cid, name)
+                )
+                reply_one = IconButton("reply", 24, 14)
+                reply_one.setToolTip(f"回复 {who}")
+                reply_one.apply_colors(self._icon, self._hover)
+                reply_one.clicked.connect(
+                    lambda _checked=False, mid=moment_id, cid=comment_id, name=who: self._begin_reply(mid, cid, name)
+                )
+                row.addWidget(line, 1)
+                row.addWidget(reply_one)
+                talk_layout.addLayout(row)
             layout.addWidget(talk)
         comment_row = QHBoxLayout()
         comment_row.setSpacing(8)
         edit = QLineEdit()
-        edit.setPlaceholderText("评论")
-        send = _button("发送")
+        target = self._reply.get(moment_id)
+        edit.setPlaceholderText(f"回复 {target[1]}" if target else "评论")
+        send = IconButton("send", 32, 16)
         send.setObjectName(f"comment-{moment_id}")
+        send.setToolTip("发送")
+        send.apply_colors(self._icon, self._hover)
+        self._boxes[moment_id] = edit
 
         def submit(mid: str = moment_id, box: QLineEdit = edit) -> None:
             text_value = box.text().strip()
             if not text_value:
                 return
+            reply_to = self._reply.get(mid, ("", ""))[0]
             box.clear()
-            self.commentClicked.emit(mid, text_value)
+            self._reply.pop(mid, None)
+            box.setPlaceholderText("评论")
+            self.commentClicked.emit(mid, text_value, reply_to)
 
+        def focus_comment(mid: str = moment_id) -> None:
+            self._reply.pop(mid, None)
+            box = self._boxes.get(mid)
+            if box is not None:
+                box.setPlaceholderText("评论")
+                box.setFocus()
+
+        reply.clicked.connect(lambda _checked=False, mid=moment_id: focus_comment(mid))
         edit.returnPressed.connect(submit)
-        send.clicked.connect(submit)
+        send.clicked.connect(lambda _checked=False: submit())
         comment_row.addWidget(edit, 1)
         comment_row.addWidget(send)
         layout.addLayout(comment_row)
         return frame
+
+    def _begin_reply(self, moment_id: str, comment_id: str, name: str) -> None:
+        if not comment_id:
+            return
+        self._reply[moment_id] = (comment_id, name)
+        box = self._boxes.get(moment_id)
+        if box is not None:
+            box.setPlaceholderText(f"回复 {name}")
+            box.setFocus()
 
 
 class DropboxBoard(QWidget):
@@ -787,6 +883,9 @@ class ProfileSettings(QWidget):
         head = QHBoxLayout()
         self.avatar = AvatarWidget(56)
         self.avatar.set_person("我")
+        self.avatar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.avatar.setToolTip("更换头像")
+        self.avatar.clicked.connect(self._pick_avatar)
         head.addWidget(self.avatar)
         fields = QVBoxLayout()
         self.name_edit = QLineEdit()
@@ -812,7 +911,7 @@ class ProfileSettings(QWidget):
         presets.addStretch(1)
         layout.addLayout(presets)
         photo_row = QHBoxLayout()
-        photo = _button("上传头像", "quiet")
+        photo = _button("更换头像", "quiet")
         photo.clicked.connect(self._pick_avatar)
         save = _button("保存资料")
         save.clicked.connect(self._save_profile)
@@ -867,6 +966,7 @@ class ProfileSettings(QWidget):
         self.avatar.set_person(self.name_edit.text() or "我", avatar=self.avatar_token)
         self.profile_hint.setText("")
         self._paint_presets()
+        self._save_profile()
 
     def _pick_avatar(self) -> None:
         from PySide6.QtWidgets import QFileDialog
@@ -879,14 +979,15 @@ class ProfileSettings(QWidget):
             return
         try:
             self.avatar_token = jpeg_token(
-                path, max_edge=48, max_chars=MAX_AVATAR_CHARS, prefix="jpeg:"
+                path, max_edge=128, max_chars=MAX_AVATAR_CHARS, prefix="jpeg:"
             )
         except Exception as exc:
             self.profile_hint.setText(str(exc))
             return
         self.avatar.set_person(self.name_edit.text() or "我", avatar=self.avatar_token)
-        self.profile_hint.setText("")
+        self.profile_hint.setText("头像已更换")
         self._paint_presets()
+        self._save_profile()
 
     def _save_profile(self) -> None:
         self.profileSaved.emit(self.name_edit.text().strip(), self.bio_edit.text().strip(), self.avatar_token)

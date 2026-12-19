@@ -425,9 +425,17 @@ class ChatServer:
         except (InvalidSignature, ProtocolError):
             await ws.send(dumps(error_msg("登录验签失败")))
             return username
-        await self._bind(ws, name)
+        old = self.online.get(name)
+        if old is not None and old is not ws:
+            try:
+                await old.send(dumps(error_msg("账号在其他终端登录")))
+                await old.close()
+            except Exception:
+                pass
+        self.online[name] = ws
         await ws.send(dumps({"type": "login_ok", "username": name}))
         log.info("login user=%s", name)
+        await self._broadcast_presence()
         await self._push_offline(ws, name)
         return name
 
@@ -601,7 +609,7 @@ class ChatServer:
         )
         check_size(outgoing)
         ct_b64 = payload.get("ciphertext") or ""
-        log.info(
+        log.debug(
             "envelope %s -> %s ciphertext_b64_len=%s",
             src,
             dst,

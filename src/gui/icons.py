@@ -109,6 +109,23 @@ _PATHS: dict[str, str] = {
     "heart": (
         '<path d="M12 20s-7-4.4-7-9a4 4 0 0 1 7-2 4 4 0 0 1 7 2c0 4.6-7 9-7 9z"/>'
     ),
+    "thumb": (
+        '<path d="M7 11v9H4.5A1.5 1.5 0 0 1 3 18.5v-6A1.5 1.5 0 0 1 4.5 11H7z"/>'
+        '<path d="M7 11.2 10.2 4.8A2 2 0 0 1 14 5.7V9h4.2a2 2 0 0 1 2 2.3l-.8 6.2A2 2 0 0 1 17.4 19H7"/>'
+    ),
+    "camera": (
+        '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/>'
+        '<circle cx="12" cy="13.5" r="3.2"/>'
+    ),
+    "camera-off": (
+        '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/>'
+        '<circle cx="12" cy="13.5" r="3.2"/>'
+        '<path d="m4 4 16 16"/>'
+    ),
+    "thumb-fill": (
+        '<path fill="current" stroke="none" d="M7 10.6V20H4.4A1.4 1.4 0 0 1 3 18.6v-6.2A1.4 1.4 0 0 1 4.4 11H7z"/>'
+        '<path fill="current" stroke="none" d="M8.2 20V11.4L11.1 5.2A1.8 1.8 0 0 1 14.4 6v3.4h4.1a1.8 1.8 0 0 1 1.8 2.1l-.8 6.3A1.8 1.8 0 0 1 17.7 20H8.2z"/>'
+    ),
 }
 
 _cache: dict[tuple[str, str, int, float], QPixmap] = {}

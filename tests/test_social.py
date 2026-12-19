@@ -32,7 +32,7 @@ async def wait_until(pred, timeout: float = 6.0) -> None:
 
 
 def test_cleaners_reject_oversize_avatar_and_file() -> None:
-    huge = "jpeg:" + base64.b64encode(b"\xff\xd8" + b"\x00" * 2000).decode("ascii")
+    huge = "jpeg:" + base64.b64encode(b"\xff\xd8" + b"\x00" * 20000).decode("ascii")
     with pytest.raises(ProtocolError, match="头像太大"):
         clean_avatar(huge)
     with pytest.raises(ProtocolError, match="24KB"):
@@ -120,6 +120,20 @@ async def _social(tmp_path: Path) -> None:
                 item["id"] == moment_id and "bob" in item["likes"] and any(c["body"] == "看到了" for c in item["comments"])
                 for item in alice.moments
             )
+        )
+        comment_id = next(
+            comment["id"]
+            for item in alice.moments
+            if item["id"] == moment_id
+            for comment in item["comments"]
+            if comment["body"] == "看到了"
+        )
+        await alice.moment_comment(moment_id, "收到", reply_to=comment_id)
+        await bob.refresh_moments()
+        replied = next(item for item in bob.moments if item["id"] == moment_id)
+        assert any(
+            comment["body"] == "收到" and comment.get("reply_name")
+            for comment in replied["comments"]
         )
         await alice.moment_post("只给自己", visibility="private")
         await bob.refresh_moments()

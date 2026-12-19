@@ -46,6 +46,7 @@ class EngineWorker(QThread):
     fatalError = Signal(str)
     callState = Signal(object)
     callAudio = Signal(object)
+    callVideo = Signal(object)
 
     def __init__(self, config: ConnectionConfig) -> None:
         super().__init__()
@@ -102,13 +103,15 @@ class EngineWorker(QThread):
         for round_index in range(4):
             if round_index:
                 self.connectionChanged.emit(False, "还没连上，正在重新查找服务器…")
-                await asyncio.sleep(2)
-            uris = await asyncio.to_thread(resolve_connection_uris, config.host, config.port)
+                await asyncio.sleep(0.25)
+            uris = await asyncio.to_thread(
+                resolve_connection_uris, config.host, config.port, refresh=round_index > 0
+            )
             for index, uri in enumerate(uris):
                 try:
                     if index or round_index:
                         self.connectionChanged.emit(False, "正在改连当前服务器…")
-                    await engine.connect(uri, intent=config.intent)
+                    await engine.connect(uri, intent=config.intent, defer_sync=True)
                     remember_connected_uri(uri)
                     return
                 except ProtocolError:
@@ -153,6 +156,7 @@ class EngineWorker(QThread):
         engine.on_file_progress = self._emit_file_progress
         engine.on_call = self._emit_call_state
         engine.on_call_audio = self._emit_call_audio
+        engine.on_call_video = self._emit_call_video
         self.engine = engine
         outbox_before = set(engine.store.list_outbox_peers())
         self.connectionChanged.emit(False, "正在连接树莓派…")
@@ -250,12 +254,22 @@ class EngineWorker(QThread):
     def _emit_call_audio(self, pcm: bytes) -> None:
         self.callAudio.emit(bytes(pcm))
 
+    def _emit_call_video(self, jpeg: bytes) -> None:
+        self.callVideo.emit(bytes(jpeg))
+
     def push_call_audio(self, pcm: bytes) -> None:
         loop = self._loop
         engine = self.engine
         if loop is None or engine is None or not loop.is_running():
             return
         loop.call_soon_threadsafe(engine.offer_call_audio, bytes(pcm))
+
+    def push_call_video(self, jpeg: bytes) -> None:
+        loop = self._loop
+        engine = self.engine
+        if loop is None or engine is None or not loop.is_running():
+            return
+        loop.call_soon_threadsafe(engine.offer_call_video, bytes(jpeg))
 
     async def _pump_inbox(self) -> None:
         while not self._stopping:
@@ -340,7 +354,7 @@ class EngineWorker(QThread):
         elif action == "send_voice":
             await self._send_voice(payload)
         elif action == "call_invite":
-            await engine.call_invite(str(payload["peer"]))
+            await engine.call_invite(str(payload["peer"]), video=bool(payload.get("video")))
             self.actionResult.emit(action, True, engine.call_view())
         elif action == "call_accept":
             await engine.call_accept()
@@ -512,7 +526,11 @@ class EngineWorker(QThread):
             self.actionResult.emit(action, True, str(payload["id"]))
             self.snapshot.emit(self._snapshot())
         elif action == "moment_comment":
-            await engine.moment_comment(str(payload["id"]), str(payload.get("body") or ""))
+            await engine.moment_comment(
+                str(payload["id"]),
+                str(payload.get("body") or ""),
+                str(payload.get("reply_to") or ""),
+            )
             self.actionResult.emit(action, True, str(payload["id"]))
             self.snapshot.emit(self._snapshot())
         elif action == "materialize_video":

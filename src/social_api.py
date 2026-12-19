@@ -11,7 +11,7 @@ import time
 import uuid
 from typing import Any
 
-from src.protocol import dumps, error_msg, validate_username
+from src.protocol import ProtocolError, dumps, error_msg, validate_username
 from src.social import (
     THREE_DAYS,
     clean_account_visibility,
@@ -152,18 +152,35 @@ def _can_see_moment(server: Any, viewer: str, moment: dict[str, Any], now: float
 def _public_moment(server: Any, viewer: str, moment: dict[str, Any], *, include_image: bool) -> dict[str, Any]:
     profile = server.store.get_profile(moment["author"])
     likes = server.store.moment_likes(moment["id"])
-    comments = []
-    for comment in server.store.moment_comments(moment["id"]):
-        author_profile = server.store.get_profile(comment["author"])
-        comments.append(
+    like_people = []
+    for liker in likes:
+        liker_profile = server.store.get_profile(liker)
+        like_people.append(
             {
-                "id": comment["id"],
-                "author": comment["author"],
-                "display_name": author_profile["display_name"],
-                "body": comment["body"],
-                "created": comment["created"],
+                "username": liker,
+                "display_name": liker_profile["display_name"],
             }
         )
+    comments = []
+    by_id = {}
+    for comment in server.store.moment_comments(moment["id"]):
+        author_profile = server.store.get_profile(comment["author"])
+        reply_to = str(comment.get("reply_to") or "")
+        reply_name = ""
+        target = by_id.get(reply_to)
+        if target is not None:
+            reply_name = str(target.get("display_name") or target.get("author") or "")
+        item = {
+            "id": comment["id"],
+            "author": comment["author"],
+            "display_name": author_profile["display_name"],
+            "body": comment["body"],
+            "created": comment["created"],
+            "reply_to": reply_to,
+            "reply_name": reply_name,
+        }
+        comments.append(item)
+        by_id[comment["id"]] = item
     image = moment["image"] if include_image else ""
     return {
         "id": moment["id"],
@@ -176,6 +193,7 @@ def _public_moment(server: Any, viewer: str, moment: dict[str, Any], *, include_
         "visibility": moment["visibility"],
         "created": moment["created"],
         "likes": likes,
+        "like_people": like_people,
         "liked": viewer in likes,
         "comments": comments,
         "mine": viewer == moment["author"],
@@ -449,10 +467,15 @@ async def on_moment_comment(server: Any, ws: Any, username: str, msg: dict[str, 
     try:
         moment = _require_visible(server, username, moment_id)
         body = clean_comment(msg.get("body"))
+        reply_to = str(msg.get("reply_to") or "").strip()
+        if reply_to:
+            target = server.store.get_comment(reply_to)
+            if target is None or target["moment_id"] != moment_id:
+                raise ProtocolError("要回复的评论不存在")
     except Exception as exc:
         await ws.send(dumps(error_msg(str(exc))))
         return
-    server.store.add_comment(uuid.uuid4().hex, moment_id, username, body)
+    server.store.add_comment(uuid.uuid4().hex, moment_id, username, body, reply_to)
     fresh = server.store.get_moment_row(moment_id)
     assert fresh is not None
     await ws.send(

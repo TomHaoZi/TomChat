@@ -7,6 +7,8 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from src.fileio import pwrite
+from src.attachments import clean_name
 from src.attachments import (
     FILE_PLAIN_CHUNK,
     MAX_FILE_BYTES,
@@ -221,7 +223,7 @@ def test_sparse_new_chunks_written_before_dense_layout_still_read(tmp_path: Path
     fd = os.open(directory / "data", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         for index, piece in enumerate(sealed.chunks):
-            os.pwrite(fd, piece, index * stride)
+            pwrite(fd, piece, index * stride)
             store.conn.execute(
                 "INSERT INTO blob_chunks(blob_id, idx, data) VALUES(?,?,?)",
                 (blob_id, index, b""),
@@ -232,3 +234,10 @@ def test_sparse_new_chunks_written_before_dense_layout_still_read(tmp_path: Path
     for index, piece in enumerate(sealed.chunks):
         assert store.blob_chunk(blob_id, index) == piece
     store.close()
+
+
+def test_windows_hostile_names_are_rewritten() -> None:
+    assert clean_name("a:b?.txt") == "a_b_.txt"
+    assert clean_name("CON.txt").startswith("_")
+    assert "/" not in clean_name("../secret.txt")
+

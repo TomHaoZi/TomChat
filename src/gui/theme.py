@@ -287,6 +287,10 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     QWidget#header {{
         border-bottom: 1px solid {p.hairline};
     }}
+    QWidget#updateBar {{
+        background: {p.accent_soft};
+        border-bottom: 1px solid {p.hairline};
+    }}
     QWidget#card, QFrame#card {{
         background: transparent;
         border: none;

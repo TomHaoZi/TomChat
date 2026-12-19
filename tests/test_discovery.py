@@ -73,9 +73,9 @@ def test_resolve_puts_public_first_when_lan_is_down(monkeypatch) -> None:
     monkeypatch.setattr("src.endpoints.lan_reachable", lambda timeout=0.6: False)
     monkeypatch.setattr(
         "src.endpoints.public_websocket_uris",
-        lambda: ["wss://fresh.lhr.life"],
+        lambda urls=None: ["wss://fresh.lhr.life"],
     )
     monkeypatch.delenv("TOMCHAT_PUBLIC_URI", raising=False)
-    uris = resolve_connection_uris("192.168.0.8", 8765)
+    uris = resolve_connection_uris("192.168.0.8", 8765, refresh=True)
     assert uris[0] == "wss://fresh.lhr.life"
     assert "ws://192.168.0.8:8765" in uris

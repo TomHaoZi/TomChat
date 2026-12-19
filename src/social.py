@@ -15,7 +15,7 @@ from src.protocol import ProtocolError, validate_username
 MOMENT_VISIBILITIES = ("friends", "three_days", "none")
 POST_VISIBILITIES = ("friends", "private")
 AVATAR_PRESETS = tuple(f"preset:{index}" for index in range(8))
-MAX_AVATAR_CHARS = 1200
+MAX_AVATAR_CHARS = 16000
 MAX_MOMENT_IMAGE_CHARS = 18000
 MAX_DISPLAY_NAME = 24
 MAX_BIO = 80

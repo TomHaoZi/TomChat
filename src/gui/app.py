@@ -53,6 +53,7 @@ class AppController:
             x, y, width, height = self.geometry
             window.setGeometry(x, y, width, height)
         window.show()
+        window.check_update()
         self.login.hide()
         self.login.accept()
 

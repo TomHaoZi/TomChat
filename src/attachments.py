@@ -20,6 +20,7 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from src.fileio import pread
 from src.voice import format_duration, read_voice
 
 MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024
@@ -138,7 +139,7 @@ def encrypt_chunk(meta: FileMeta, index: int, piece: bytes) -> bytes:
 
 def read_plain_chunk(fd: int, meta: FileMeta, index: int) -> bytes:
     want = plaintext_len(meta.size, meta.chunks, index)
-    piece = os.pread(fd, want, index * plain_chunk_size(meta.size, meta.chunks))
+    piece = pread(fd, want, index * plain_chunk_size(meta.size, meta.chunks))
     if len(piece) != want:
         raise AttachmentError("文件读取中断")
     return piece
@@ -309,18 +310,34 @@ def chunk_aad(file_id: bytes, index: int, total: int) -> bytes:
     return file_id + index.to_bytes(4, "big") + total.to_bytes(4, "big")
 
 
+_BAD_FILE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
+
+
 def clean_name(name: str) -> str:
-    base = Path(str(name or "")).name.replace("\x00", "").replace("/", "_").replace("\\", "_")
-    base = base.strip()
+    raw = str(name or "").replace("\x00", "")
+    base = raw.replace("\\", "/").split("/")[-1].strip()
+    base = _BAD_FILE_CHARS.sub("_", base).rstrip(" .")
     if base in {"", ".", ".."}:
         base = "file"
+    stem = base.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED:
+        base = "_" + base
     if len(base) > MAX_NAME_LEN:
-        stem, dot, ext = base.rpartition(".")
+        stem_part, dot, ext = base.rpartition(".")
         if dot and 0 < len(ext) <= 16:
             keep = MAX_NAME_LEN - len(ext) - 1
-            base = f"{stem[:keep]}.{ext}"
+            base = f"{stem_part[:keep]}.{ext}"
         else:
             base = base[:MAX_NAME_LEN]
+        base = base.rstrip(" .") or "file"
     return base
 
 

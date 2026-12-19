@@ -123,7 +123,7 @@ class CallPlayback(QObject):
         if not pcm or self._sink is None:
             return
         self._pending.append(bytes(pcm))
-        if not self._started and len(self._pending) >= 3:
+        if not self._started and len(self._pending) >= 2:
             self._started = True
         if self._started:
             self._drain()

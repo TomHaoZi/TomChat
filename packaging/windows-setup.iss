@@ -1,6 +1,6 @@
 ; Windows 安装包。用户下载 TomChat-Setup.exe 后直接安装并打开，不必准备 Python 或源码。
 #define MyAppName "TomChat"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "TomChat.exe"
 
 [Setup]
@@ -39,7 +39,7 @@ Name: "{autodesktop}\TomChat"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktop
 
 [Run]
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "正在安装缺少的运行库..."; Check: NeedsVCRedist; Flags: waituntilterminated
-Filename: "{app}\{#MyAppExeName}"; Description: "打开 TomChat"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "打开 TomChat"; Flags: nowait postinstall
 
 [Code]
 function NeedsVCRedist: Boolean;

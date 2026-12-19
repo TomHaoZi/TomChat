@@ -163,6 +163,8 @@ def paint_avatar(
 
 
 class AvatarWidget(QWidget):
+    clicked = Signal()
+
     def __init__(self, size: int = 40, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFixedSize(size, size)
@@ -187,6 +189,11 @@ class AvatarWidget(QWidget):
         self.group = group
         self.avatar = avatar
         self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
     def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import Qt, QRectF, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from src.call import elapsed_seconds, format_call_clock
@@ -90,6 +90,7 @@ class CallOverlay(QWidget):
     acceptClicked = Signal()
     rejectClicked = Signal()
     hangupClicked = Signal()
+    cameraClicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -100,12 +101,20 @@ class CallOverlay(QWidget):
         self._started: float | None = None
         self._muted = False
         self._peer = ""
+        self._media = "audio"
+        self._path = ""
+        self._camera_off = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 36, 24, 28)
         layout.setSpacing(8)
         layout.addStretch(2)
 
+        self.remote_video = QLabel(self)
+        self.remote_video.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.remote_video.setMinimumHeight(180)
+        self.remote_video.hide()
+        layout.addWidget(self.remote_video)
         self.avatar = AvatarWidget(96, self)
         layout.addWidget(self.avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
         self.name_label = QLabel("")
@@ -128,13 +137,16 @@ class CallOverlay(QWidget):
         self.accept_button = CallRoundButton("callAccept", "接听", "phone")
         self.reject_button = CallRoundButton("callReject", "挂断", "phone")
         self.mute_button = CallRoundButton("callMute", "静音", "mic")
+        self.camera_button = CallRoundButton("callCamera", "摄像头", "camera")
         self.hangup_button = CallRoundButton("callHangup", "挂断", "phone")
         self.accept_button.clicked.connect(lambda _checked=False: self.acceptClicked.emit())
         self.reject_button.clicked.connect(lambda _checked=False: self.rejectClicked.emit())
         self.mute_button.clicked.connect(self._toggle_mute)
+        self.camera_button.clicked.connect(self._toggle_camera)
         self.hangup_button.clicked.connect(lambda _checked=False: self.hangupClicked.emit())
         buttons.addWidget(self.accept_button)
         buttons.addWidget(self.mute_button)
+        buttons.addWidget(self.camera_button)
         buttons.addWidget(self.reject_button)
         buttons.addWidget(self.hangup_button)
         buttons.addStretch(1)
@@ -178,13 +190,21 @@ class CallOverlay(QWidget):
         self._phase = phase
         self._started = state.get("started")
         self._peer = str(state.get("peer") or "")
+        self._media = str(state.get("media") or "audio")
+        self._path = str(state.get("path") or "")
+        if phase != "active":
+            self._camera_off = False
+            self.remote_video.hide()
+            self.remote_video.clear()
         self.name_label.setText(title or self._peer)
         self.avatar.set_person(self._peer or title, online=online)
         self.secure_label.setVisible(phase != "idle")
         self.accept_button.setVisible(phase == "incoming")
         self.reject_button.setVisible(phase == "incoming")
         self.mute_button.setVisible(phase == "active")
+        self.camera_button.setVisible(phase == "active" and self._media == "video")
         self.hangup_button.setVisible(phase in {"outgoing", "active"})
+        self.avatar.setVisible(not (phase == "active" and self._media == "video" and self.remote_video.pixmap() is not None))
         self._paint_buttons()
         self._tick()
         if phase == "active":
@@ -215,17 +235,55 @@ class CallOverlay(QWidget):
         self.mute_button.set_colors(mute_fill, text, icon, 0)
         self.mute_button.set_icon("mic-off" if self._muted else "mic")
         self.mute_button.set_label("取消静音" if self._muted else "静音")
+        camera_fill = palette.bg_input if palette is not None else "#242F3D"
+        camera_icon = text
+        if self._camera_off:
+            camera_fill = palette.danger_bg if palette is not None else "#3F1E24"
+            camera_icon = danger
+        self.camera_button.set_colors(camera_fill, text, camera_icon, 0)
+        self.camera_button.set_icon("camera-off" if self._camera_off else "camera")
+        self.camera_button.set_label("打开摄像头" if self._camera_off else "关闭摄像头")
 
     def _toggle_mute(self, _checked: bool = False) -> None:
         self._muted = not self._muted
         self._paint_buttons()
 
+    def _toggle_camera(self, _checked: bool = False) -> None:
+        self._camera_off = not self._camera_off
+        self._paint_buttons()
+        self.cameraClicked.emit()
+
+    @property
+    def camera_off(self) -> bool:
+        return self._camera_off
+
+    def show_remote_jpeg(self, jpeg: bytes) -> None:
+        image = QImage.fromData(jpeg, "JPEG")
+        if image.isNull():
+            return
+        from PySide6.QtGui import QPixmap
+
+        pix = QPixmap.fromImage(image)
+        self.remote_video.setPixmap(
+            pix.scaled(
+                max(240, self.width() - 48),
+                280,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+        )
+        self.remote_video.show()
+        self.avatar.hide()
+
     def _tick(self) -> None:
         if self._phase == "outgoing":
             self.status_label.setText("正在等待对方接听…")
         elif self._phase == "incoming":
-            self.status_label.setText("邀请你语音通话")
+            self.status_label.setText("邀请你视频通话" if self._media == "video" else "邀请你语音通话")
         elif self._phase == "active":
-            self.status_label.setText(format_call_clock(elapsed_seconds(self._started, time.time())))
+            clock = format_call_clock(elapsed_seconds(self._started, time.time()))
+            if self._path == "direct":
+                clock += " · 直连"
+            self.status_label.setText(clock)
         else:
             self.status_label.setText("")

@@ -24,7 +24,9 @@ FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000
 INVITE_TTL = 45
 RING_TIMEOUT = 45
 CALLEE_TIMEOUT = 50
-CALL_OPS = frozenset({"invite", "accept", "reject", "cancel", "hangup", "busy"})
+CALL_OPS = frozenset({"invite", "accept", "reject", "cancel", "hangup", "busy", "candidates"})
+CALL_MEDIA = frozenset({"audio", "video"})
+MAX_CALL_PAYLOAD = 1400
 
 
 @dataclass
@@ -38,6 +40,9 @@ class CallSession:
     started: float | None = None
     send_seq: int = 0
     recv_seen: set[int] = field(default_factory=set)
+    media: str = "audio"
+    path: str = ""
+    peer_cands: list[str] = field(default_factory=list)
 
 
 def format_call_clock(seconds: int) -> str:
@@ -92,7 +97,47 @@ def parse_call_body(raw: object) -> dict[str, object]:
             raise ValueError
     elif "key" in raw:
         raise ValueError
-    return {"op": op, "id": bytes.fromhex(call_id), "ts": ts, "key": key}
+    media = raw.get("media", "audio")
+    if media not in CALL_MEDIA:
+        raise ValueError
+    if op != "invite" and "media" in raw:
+        raise ValueError
+    cands = _clean_candidates(raw.get("cands"))
+    if op not in {"invite", "accept", "candidates"} and "cands" in raw:
+        raise ValueError
+    if op == "candidates" and not cands:
+        raise ValueError
+    return {
+        "op": op,
+        "id": bytes.fromhex(call_id),
+        "ts": ts,
+        "key": key,
+        "media": media,
+        "cands": cands,
+    }
+
+
+def _clean_candidates(raw: object) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 8:
+        raise ValueError
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or item.count(":") != 1:
+            raise ValueError
+        host, port_text = item.split(":")
+        if not host or len(host) > 45 or not port_text.isdigit():
+            raise ValueError
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise ValueError
+        if any(ch not in "0123456789abcdefABCDEF.:" for ch in host):
+            raise ValueError
+        token = f"{host}:{port}"
+        if token not in cleaned:
+            cleaned.append(token)
+    return cleaned
 
 
 def pack_call_frame(
@@ -187,6 +232,43 @@ def _aad(call_id: bytes, direction: int, seq: int) -> bytes:
     return call_id + bytes([direction]) + seq.to_bytes(4, "big")
 
 
+def seal_payload(key: bytes, call_id: bytes, direction: int, seq: int, payload: bytes) -> bytes:
+    if (
+        len(key) != CALL_KEY_LEN
+        or len(call_id) != CALL_ID_LEN
+        or direction not in (0, 1)
+        or isinstance(seq, bool)
+        or not isinstance(seq, int)
+        or not 0 <= seq <= 0xFFFFFFFF
+        or not isinstance(payload, (bytes, bytearray))
+        or not 1 <= len(payload) <= MAX_CALL_PAYLOAD
+    ):
+        raise ProtocolError("通话帧无效")
+    return AESGCM(key).encrypt(_nonce(direction, seq), bytes(payload), _aad(call_id, direction, seq))
+
+
+def open_payload(key: bytes, call_id: bytes, direction: int, seq: int, ciphertext: bytes) -> bytes:
+    if (
+        len(key) != CALL_KEY_LEN
+        or len(call_id) != CALL_ID_LEN
+        or direction not in (0, 1)
+        or isinstance(seq, bool)
+        or not isinstance(seq, int)
+        or not 0 <= seq <= 0xFFFFFFFF
+        or not isinstance(ciphertext, (bytes, bytearray))
+    ):
+        raise ProtocolError("通话帧校验失败")
+    try:
+        plain = AESGCM(key).decrypt(
+            _nonce(direction, seq), bytes(ciphertext), _aad(call_id, direction, seq)
+        )
+    except Exception as exc:
+        raise ProtocolError("通话帧校验失败") from exc
+    if not 1 <= len(plain) <= MAX_CALL_PAYLOAD:
+        raise ProtocolError("通话帧校验失败")
+    return plain
+
+
 def seal_frame(key: bytes, call_id: bytes, direction: int, seq: int, pcm: bytes) -> bytes:
     if (
         len(key) != CALL_KEY_LEN
@@ -200,7 +282,7 @@ def seal_frame(key: bytes, call_id: bytes, direction: int, seq: int, pcm: bytes)
         or len(pcm) % 2
     ):
         raise ProtocolError("通话音频帧无效")
-    return AESGCM(key).encrypt(_nonce(direction, seq), bytes(pcm), _aad(call_id, direction, seq))
+    return seal_payload(key, call_id, direction, seq, bytes(pcm))
 
 
 def open_frame(key: bytes, call_id: bytes, direction: int, seq: int, ciphertext: bytes) -> bytes:
@@ -214,9 +296,7 @@ def open_frame(key: bytes, call_id: bytes, direction: int, seq: int, ciphertext:
         or not isinstance(ciphertext, (bytes, bytearray))
     ):
         raise ProtocolError("通话帧校验失败")
-    try:
-        return AESGCM(key).decrypt(
-            _nonce(direction, seq), bytes(ciphertext), _aad(call_id, direction, seq)
-        )
-    except Exception as exc:
-        raise ProtocolError("通话帧校验失败") from exc
+    plain = open_payload(key, call_id, direction, seq, ciphertext)
+    if len(plain) > FRAME_BYTES or len(plain) % 2:
+        raise ProtocolError("通话帧校验失败")
+    return plain

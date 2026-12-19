@@ -3,6 +3,8 @@ name: 桌面安装包
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - packaging/update.json
   workflow_dispatch:
 
 permissions:
@@ -47,6 +49,7 @@ jobs:
     needs: [macos, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: packages
@@ -55,9 +58,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re
+          version = re.search(r'APP_VERSION = "([^"]+)"', pathlib.Path("src/version.py").read_text()).group(1)
+          def digest(name):
+              return hashlib.sha256(pathlib.Path("packages", name).read_bytes()).hexdigest()
+          manifest = {
+              "version": version,
+              "notes": "打开 TomChat 后如果有新版本，点「立即更新」即可，不用重新下载安装。",
+              "windows": {"name": "TomChat-Setup.exe", "sha256": digest("TomChat-Setup.exe")},
+              "macos": {"name": "TomChat-macOS.zip", "sha256": digest("TomChat-macOS.zip")},
+          }
+          pathlib.Path("packages/update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+          pathlib.Path("packaging/update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+          PY
           if ! gh release view desktop --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create desktop --repo "$GITHUB_REPOSITORY" --title "TomChat 桌面安装包" --notes "macOS 下载 TomChat-macOS.zip。Windows 下载 TomChat-Setup.exe，安装后直接打开。不用下载代码，也不用安装 Python。"
+            gh release create desktop --repo "$GITHUB_REPOSITORY" --title "TomChat 桌面安装包" --notes "第一次下载 Windows 用 TomChat-Setup.exe，macOS 用 TomChat-macOS.zip。装好以后，有新版本时在软件里点立即更新。"
           else
-            gh release edit desktop --repo "$GITHUB_REPOSITORY" --notes "macOS 下载 TomChat-macOS.zip。Windows 下载 TomChat-Setup.exe，安装后直接打开。不用下载代码，也不用安装 Python。"
+            gh release edit desktop --repo "$GITHUB_REPOSITORY" --notes "第一次下载 Windows 用 TomChat-Setup.exe，macOS 用 TomChat-macOS.zip。装好以后，有新版本时在软件里点立即更新。"
           fi
-          gh release upload desktop --repo "$GITHUB_REPOSITORY" --clobber packages/TomChat-macOS.zip packages/TomChat-Windows.zip packages/TomChat-Setup.exe
+          gh release upload desktop --repo "$GITHUB_REPOSITORY" --clobber packages/TomChat-macOS.zip packages/TomChat-Windows.zip packages/TomChat-Setup.exe packages/update.json
+      - name: 把更新清单写回仓库
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging/update.json
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "更新软件内更新清单"
+          git push

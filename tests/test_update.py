@@ -1,0 +1,46 @@
+"""软件内更新只接受更高版本，并且安装包必须通过校验。"""
+
+import hashlib
+from pathlib import Path
+
+from src.update import available_update, download_package, is_newer, parse_version
+from src.version import APP_VERSION
+
+
+def test_version_order() -> None:
+    assert parse_version("1.1.0") > parse_version("1.0.9")
+    assert is_newer("1.2.0", "1.1.0")
+    assert not is_newer(APP_VERSION, APP_VERSION)
+    assert not is_newer("1.0.0", "1.1.0")
+
+
+def test_manifest_requires_newer_version_and_hash() -> None:
+    current = {
+        "version": APP_VERSION,
+        "windows": {"name": "TomChat-Setup.exe", "sha256": "a" * 64},
+        "macos": {"name": "TomChat-macOS.zip", "sha256": "b" * 64},
+    }
+    assert available_update(current) is None
+    newer = dict(current)
+    newer["version"] = "9.0.0"
+    found = available_update(newer)
+    assert found is not None
+    assert found["version"] == "9.0.0"
+
+
+def test_download_rejects_wrong_hash(tmp_path: Path, monkeypatch) -> None:
+    payload = b"tomchat-update"
+    monkeypatch.setattr("src.update._fetch", lambda url, timeout=4: payload)
+    update = {
+        "name": "TomChat-Setup.exe",
+        "sha256": hashlib.sha256(b"other").hexdigest(),
+    }
+    try:
+        download_package(update, tmp_path / "TomChat-Setup.exe")
+    except RuntimeError as exc:
+        assert "校验失败" in str(exc)
+    else:
+        raise AssertionError("错误的更新包被收下了")
+    update["sha256"] = hashlib.sha256(payload).hexdigest()
+    download_package(update, tmp_path / "TomChat-Setup.exe")
+    assert (tmp_path / "TomChat-Setup.exe").read_bytes() == payload

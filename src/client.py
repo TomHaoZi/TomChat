@@ -39,6 +39,8 @@ from src.call import (
     open_frame,
     pack_call_frame,
     parse_call_body,
+    open_payload,
+    seal_payload,
     seal_frame,
     unpack_call_frame,
 )
@@ -70,6 +72,8 @@ from src.attachments import (
     resolve_rel,
     seal_path,
 )
+from src.fileio import pwrite
+from src.direct_call import DIRECT_WAIT, DirectCall
 from src.voice import (
     MAX_VOICE_MS,
     MIN_VOICE_MS,
@@ -225,10 +229,15 @@ class ChatEngine:
     on_file_progress: Any = None
     on_call: Any = None
     on_call_audio: Any = None
+    on_call_video: Any = None
     _call: CallSession | None = None
     _call_out: asyncio.Queue | None = None
     _call_timer_task: asyncio.Task | None = None
     _call_pump_task: asyncio.Task | None = None
+    _direct: DirectCall | None = None
+    _direct_task: asyncio.Task | None = None
+    _video_parts: dict[int, dict[int, bytes]] = field(default_factory=dict)
+    _video_need: dict[int, int] = field(default_factory=dict)
 
     @classmethod
     def open(cls, username: str, password: str, db_path: str) -> ChatEngine:
@@ -360,7 +369,7 @@ class ChatEngine:
         self.connected = False
         self._dropping = False
 
-    async def connect(self, uri: str, intent: str = "auto") -> None:
+    async def connect(self, uri: str, intent: str = "auto", *, defer_sync: bool = False) -> None:
         # 密文压不下去。默认的 permessage-deflate 会把大视频拖慢一个数量级。
         if self.ws is not None or self._tasks:
             await self.drop_connection()
@@ -408,6 +417,20 @@ class ChatEngine:
                 self.identity.ik_dh_pub,
                 self.identity.pq_pub,
             )
+        try:
+            await self.refresh_friends()
+        except Exception:
+            self.last_error = "好友将在下次同步"
+        if defer_sync:
+            self._tasks.append(asyncio.create_task(self._sync_after_login()))
+            return
+        await self._sync_after_login()
+
+    async def refresh_friends(self) -> None:
+        state = await self.request({"type": "friend_list"}, "friend_state")
+        self._apply_social(state)
+
+    async def _sync_after_login(self) -> None:
         await self._retry_outboxes()
         try:
             await self._retry_incoming_files()
@@ -430,6 +453,7 @@ class ChatEngine:
             await self.refresh_group_invites()
         except Exception:
             self.last_error = "群邀请将在下次同步"
+        await self.inbox.put(Incoming("系统", "", None, "social"))
 
     async def _retry_outboxes(self) -> None:
         """重连后重发原始加密信封，不再次推进双棘轮。"""
@@ -931,6 +955,8 @@ class ChatEngine:
             "peer": session.peer,
             "role": session.role,
             "started": session.started,
+            "media": session.media,
+            "path": session.path,
         }
 
     def _emit_call(self) -> None:
@@ -943,7 +969,7 @@ class ChatEngine:
         if callback is not None:
             callback(pcm)
 
-    async def call_invite(self, peer: str) -> None:
+    async def call_invite(self, peer: str, video: bool = False) -> None:
         validate_username(peer)
         if peer == self.username:
             raise ProtocolError("不能给自己打电话")
@@ -958,11 +984,13 @@ class ChatEngine:
             role="caller",
             phase="outgoing",
             direction=0,
+            media="video" if video else "audio",
         )
         self._call = session
         self._emit_call()
         try:
-            await self._send_call_signal(peer, "invite", call_id, key)
+            await self._send_call_signal(peer, "invite", call_id, key, media=session.media)
+            await self._start_direct(session)
         except Exception:
             if self._call is session:
                 self._finish_call(session, "")
@@ -974,7 +1002,8 @@ class ChatEngine:
         session = self._call
         if session is None or session.phase != "incoming":
             raise ProtocolError("没有来电")
-        await self._send_call_signal(session.peer, "accept", session.call_id)
+        cands = self._direct.local_candidates() if self._direct is not None else []
+        await self._send_call_signal(session.peer, "accept", session.call_id, cands=cands)
         if self._call is session and session.phase == "incoming":
             self._activate_call(session)
 
@@ -1013,7 +1042,8 @@ class ChatEngine:
         queue.put_nowait(bytes(pcm))
 
     def _call_duration_text(self, session: CallSession) -> str:
-        return f"语音通话 {format_call_clock(elapsed_seconds(session.started))}"
+        kind = "视频通话" if session.media == "video" else "语音通话"
+        return f"{kind} {format_call_clock(elapsed_seconds(session.started))}"
 
     def _call_history_conv(self, peer: str) -> str:
         best_conv = f"dm:{peer}"
@@ -1034,12 +1064,15 @@ class ChatEngine:
 
     def _stop_call_tasks(self) -> None:
         current = asyncio.current_task()
-        for attr in ("_call_timer_task", "_call_pump_task"):
+        for attr in ("_call_timer_task", "_call_pump_task", "_direct_task"):
             task = getattr(self, attr)
             setattr(self, attr, None)
             if task is not None and task is not current and not task.done():
                 task.cancel()
         self._call_out = None
+        self._close_direct()
+        self._video_parts.clear()
+        self._video_need.clear()
 
     def _finish_call(self, session: CallSession, text: str) -> None:
         if self._call is not session:
@@ -1104,12 +1137,17 @@ class ChatEngine:
         op: str,
         call_id: bytes,
         key: bytes | None = None,
+        media: str = "",
+        cands: list[str] | None = None,
     ) -> None:
         body: dict[str, Any] = {"op": op, "id": call_id.hex(), "ts": int(time.time())}
         if op == "invite":
             if key is None or len(key) != 32:
                 raise ProtocolError("通话钥匙无效")
             body["key"] = b64e(key)
+            body["media"] = media if media in {"audio", "video"} else "audio"
+        if cands:
+            body["cands"] = list(cands)[:8]
         lock = self._peer_locks.setdefault(peer, asyncio.Lock())
         async with lock:
             await self._flush_outbox(peer)
@@ -1149,6 +1187,199 @@ class ChatEngine:
             if x3dh is not None:
                 self.pending_x3dh.pop(peer, None)
 
+    def offer_call_video(self, jpeg: bytes) -> None:
+        session = self._call
+        if session is None or session.phase != "active" or session.media != "video":
+            return
+        if not isinstance(jpeg, (bytes, bytearray)) or not jpeg or len(jpeg) > 48_000:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._send_video_frame(bytes(jpeg)))
+
+    async def _send_video_frame(self, jpeg: bytes) -> None:
+        session = self._call
+        if session is None or session.phase != "active":
+            return
+        frame_id = session.send_seq & 0xFFFFFFFF
+        piece_size = 900
+        count = (len(jpeg) + piece_size - 1) // piece_size
+        if count < 1 or count > 64:
+            return
+        for index in range(count):
+            piece = jpeg[index * piece_size : (index + 1) * piece_size]
+            payload = (
+                b"V"
+                + frame_id.to_bytes(4, "big")
+                + index.to_bytes(2, "big")
+                + count.to_bytes(2, "big")
+                + piece
+            )
+            await self._send_call_payload(session, payload)
+
+    async def _send_call_payload(self, session: CallSession, payload: bytes) -> None:
+        if self._call is not session or session.phase != "active":
+            return
+        seq = session.send_seq
+        session.send_seq = seq + 1
+        try:
+            ciphertext = seal_payload(session.key, session.call_id, session.direction, seq, payload)
+        except Exception:
+            return
+        direct = self._direct
+        blob = bytes([session.direction]) + seq.to_bytes(4, "big") + ciphertext
+        if direct is not None and direct.ready and direct.send_media(blob):
+            session.path = "direct"
+            return
+        if session.path != "relay":
+            return
+        if not self.connected or self.ws is None:
+            return
+        frame = pack_call_frame(
+            self.username,
+            session.peer,
+            session.call_id,
+            session.direction,
+            seq,
+            ciphertext,
+        )
+        try:
+            async with self._send_lock:
+                if self.ws is None:
+                    return
+                await self.ws.send(frame)
+        except Exception:
+            return
+
+    def _close_direct(self) -> None:
+        direct = self._direct
+        self._direct = None
+        if direct is None:
+            return
+        try:
+            asyncio.get_running_loop().remove_reader(direct.fileno())
+        except Exception:
+            pass
+        direct.close()
+
+    async def _start_direct(self, session: CallSession) -> None:
+        if self._call is not session or self._direct is not None:
+            return
+        try:
+            direct = DirectCall(session.key, session.call_id, self._on_direct_media)
+        except OSError:
+            session.path = "relay"
+            self._emit_call()
+            return
+        self._direct = direct
+        try:
+            asyncio.get_running_loop().add_reader(direct.fileno(), direct.drain)
+        except Exception:
+            session.path = "relay"
+        if session.peer_cands:
+            direct.set_targets(session.peer_cands)
+        direct.on_mapped = lambda mapped, current=session: self._direct_mapped(current, mapped)
+        direct.begin_stun()
+        try:
+            await self._send_call_signal(
+                session.peer, "candidates", session.call_id, cands=direct.local_candidates()
+            )
+        except Exception:
+            self.last_error = "直连地址没有发出去"
+        self._direct_task = asyncio.create_task(self._direct_loop(session))
+
+    def _direct_mapped(self, session: CallSession, mapped: str) -> None:
+        direct = self._direct
+        if self._call is not session or direct is None or not mapped:
+            return
+        cands = direct.add_mapped(mapped)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(
+            self._send_call_signal(session.peer, "candidates", session.call_id, cands=cands)
+        )
+
+    async def _direct_loop(self, session: CallSession) -> None:
+        started = time.time()
+        announced = ""
+        try:
+            while self._call is session:
+                direct = self._direct
+                if direct is None:
+                    return
+                direct.punch()
+                if direct.ready and session.path != "direct":
+                    session.path = "direct"
+                    self._emit_call()
+                    announced = "direct"
+                elif (
+                    not direct.ready
+                    and session.phase == "active"
+                    and session.path != "relay"
+                    and time.time() - started >= DIRECT_WAIT
+                ):
+                    session.path = "relay"
+                    self._emit_call()
+                    announced = "relay"
+                elif announced == "direct" and not direct.ready:
+                    session.path = ""
+                await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            return
+
+    def _on_direct_media(self, blob: bytes) -> None:
+        if len(blob) < 1 + 4 + 16:
+            return
+        direction = blob[0]
+        seq = int.from_bytes(blob[1:5], "big")
+        self._accept_call_payload(direction, seq, blob[5:])
+
+    def _accept_call_payload(self, direction: int, seq: int, ciphertext: bytes) -> None:
+        session = self._call
+        if session is None or session.phase != "active":
+            return
+        expected = 0 if session.role == "callee" else 1
+        if direction != expected or seq in session.recv_seen:
+            return
+        try:
+            plain = open_payload(session.key, session.call_id, direction, seq, ciphertext)
+        except Exception:
+            return
+        session.recv_seen.add(seq)
+        if len(session.recv_seen) > 256:
+            session.recv_seen = set(sorted(session.recv_seen)[-128:])
+        if plain.startswith(b"A"):
+            pcm = plain[1:]
+            if pcm and len(pcm) <= FRAME_BYTES and len(pcm) % 2 == 0:
+                self._emit_call_audio(pcm)
+            return
+        if not plain.startswith(b"V") or len(plain) < 9:
+            return
+        frame_id = int.from_bytes(plain[1:5], "big")
+        index = int.from_bytes(plain[5:7], "big")
+        count = int.from_bytes(plain[7:9], "big")
+        if count < 1 or count > 64 or index >= count:
+            return
+        parts = self._video_parts.setdefault(frame_id, {})
+        parts[index] = plain[9:]
+        self._video_need[frame_id] = count
+        if len(parts) < count:
+            if len(self._video_parts) > 8:
+                oldest = min(self._video_parts)
+                self._video_parts.pop(oldest, None)
+                self._video_need.pop(oldest, None)
+            return
+        jpeg = b"".join(parts[i] for i in range(count))
+        self._video_parts.pop(frame_id, None)
+        self._video_need.pop(frame_id, None)
+        callback = self.on_call_video
+        if callback is not None and jpeg.startswith(b"\xff\xd8"):
+            callback(jpeg)
+
     async def _call_audio_pump(self) -> None:
         try:
             while True:
@@ -1159,26 +1390,23 @@ class ChatEngine:
                 if pcm is None:
                     return
                 session = self._call
-                if session is None or session.phase != "active" or not self.connected or self.ws is None:
+                if session is None or session.phase != "active":
                     continue
-                seq = session.send_seq
-                session.send_seq = seq + 1
-                try:
-                    ciphertext = seal_frame(session.key, session.call_id, session.direction, seq, pcm)
-                    frame = pack_call_frame(
-                        self.username,
-                        session.peer,
-                        session.call_id,
-                        session.direction,
-                        seq,
-                        ciphertext,
-                    )
-                    async with self._send_lock:
-                        if self.ws is None:
-                            return
-                        await self.ws.send(frame)
-                except Exception:
+                waited = 0.0
+                while (
+                    self._call is session
+                    and session.phase == "active"
+                    and not (self._direct is not None and self._direct.ready)
+                    and session.path != "relay"
+                    and waited < DIRECT_WAIT
+                ):
+                    await asyncio.sleep(0.02)
+                    waited += 0.02
+                if self._call is not session or session.phase != "active":
                     continue
+                if not (self._direct is not None and self._direct.ready) and session.path != "relay":
+                    session.path = "relay"
+                await self._send_call_payload(session, b"A" + pcm)
         except asyncio.CancelledError:
             return
 
@@ -1190,16 +1418,9 @@ class ChatEngine:
                 return
             if sender != session.peer or call_id != session.call_id:
                 return
-            expected = 0 if session.role == "callee" else 1
-            if direction != expected or seq in session.recv_seen:
-                return
-            pcm = open_frame(session.key, call_id, direction, seq, ciphertext)
         except Exception:
             return
-        session.recv_seen.add(seq)
-        if len(session.recv_seen) > 256:
-            session.recv_seen = set(sorted(session.recv_seen)[-128:])
-        self._emit_call_audio(pcm)
+        self._accept_call_payload(direction, seq, ciphertext)
 
     async def _on_call_signal(self, sender: str, raw: object) -> None:
         try:
@@ -1233,12 +1454,26 @@ class ChatEngine:
                 direction=1,
             )
             self._call = incoming
+            incoming.media = str(call.get("media") or "audio")
+            incoming.peer_cands = list(call.get("cands") or [])
             self._arm_call_timer(incoming, CALLEE_TIMEOUT, "callee")
             self._emit_call()
+            try:
+                await self._start_direct(incoming)
+            except Exception:
+                incoming.path = "relay"
             return
         if session is None or session.call_id != call_id:
             return
+        if op == "candidates":
+            session.peer_cands = list(call.get("cands") or [])
+            if self._direct is not None:
+                self._direct.set_targets(session.peer_cands)
+            return
         if op == "accept" and session.role == "caller" and session.phase == "outgoing":
+            session.peer_cands = list(call.get("cands") or session.peer_cands)
+            if self._direct is not None and session.peer_cands:
+                self._direct.set_targets(session.peer_cands)
             self._activate_call(session)
         elif op == "reject" and session.role == "caller":
             text = self._call_duration_text(session) if session.phase == "active" else "对方已拒绝"
@@ -2112,7 +2347,7 @@ class ChatEngine:
 
         def write_piece(index: int, ciphertext: bytes) -> int:
             piece = decrypt_chunk(meta, index, ciphertext)
-            os.pwrite(out, piece, index * plain_chunk_size(meta.size, meta.chunks))
+            pwrite(out, piece, index * plain_chunk_size(meta.size, meta.chunks))
             return len(piece)
 
         async def one(index: int) -> None:
@@ -2386,31 +2621,34 @@ class ChatEngine:
         return {str(item.get("username")) for item in self.friends}
 
     async def refresh_social(self) -> None:
-        state = await self.request({"type": "friend_list"}, "friend_state")
+        state, profile, privacy = await asyncio.gather(
+            self.request({"type": "friend_list"}, "friend_state"),
+            self.request({"type": "profile_get"}, "profile"),
+            self.request({"type": "privacy_get"}, "privacy"),
+        )
         self._apply_social(state)
-        profile = await self.request({"type": "profile_get"}, "profile")
         self.profile = dict(profile.get("profile") or {})
-        privacy = await self.request({"type": "privacy_get"}, "privacy")
         self.privacy = dict(privacy.get("privacy") or {})
         await self.refresh_moments()
 
     async def refresh_moments(self) -> None:
         feed = await self.request({"type": "moment_feed"}, "moment_feed")
         moments = list(feed.get("moments") or [])
-        loaded = 0
-        for item in moments:
-            if not item.get("has_image") or loaded >= 8:
-                continue
+        pending = [item for item in moments if item.get("has_image")][:8]
+
+        async def load_image(item: dict[str, Any]) -> None:
             try:
                 detail = await self.request(
                     {"type": "moment_get", "id": item.get("id")}, "moment_item"
                 )
             except Exception:
-                continue
+                return
             image = str((detail.get("moment") or {}).get("image") or "")
             if image:
                 item["image"] = image
-                loaded += 1
+
+        if pending:
+            await asyncio.gather(*(load_image(item) for item in pending))
         self.moments = moments
 
     async def friend_request(self, username: str, greeting: str = "") -> dict[str, Any]:
@@ -2505,9 +2743,14 @@ class ChatEngine:
         await self.request({"type": "moment_like", "id": moment_id}, "moment_ok")
         await self.refresh_moments()
 
-    async def moment_comment(self, moment_id: str, body: str) -> None:
+    async def moment_comment(self, moment_id: str, body: str, reply_to: str = "") -> None:
         await self.request(
-            {"type": "moment_comment", "id": moment_id, "body": body},
+            {
+                "type": "moment_comment",
+                "id": moment_id,
+                "body": body,
+                "reply_to": reply_to,
+            },
             "moment_ok",
         )
         await self.refresh_moments()

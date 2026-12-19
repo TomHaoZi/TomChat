@@ -163,6 +163,7 @@ async def _call(tmp_path: Path) -> None:
             assert key not in str(alice.call_view()).encode()
 
             pcm = (MARKER * 80)[:FRAME_BYTES]
+            await asyncio.sleep(0.4)
             alice_ns = alice.sessions["bob"].ns
             bob_ns = bob.sessions["alice"].ns
             alice.offer_call_audio(pcm)

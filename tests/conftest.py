@@ -12,6 +12,8 @@ import sys
 
 import pytest
 
+os.environ.setdefault("TOMCHAT_DISABLE_STUN", "1")
+
 
 def pytest_ignore_collect(collection_path, config) -> bool | None:
     del config

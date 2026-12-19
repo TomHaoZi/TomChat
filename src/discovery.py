@@ -7,6 +7,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable
 from urllib.parse import urlparse
 
@@ -30,7 +31,7 @@ ALLOWED_SUFFIXES = (
     ".tunnl.gg",
 )
 CACHE_NAME = "public-uri.txt"
-FETCH_TIMEOUT = 4
+FETCH_TIMEOUT = 2
 MAX_AGE_SECONDS = 7 * 24 * 3600
 
 
@@ -134,16 +135,20 @@ def fetch_signed_url(public_key: bytes | None = None) -> str:
     return newest_url
 
 
+def _github_one(url: str) -> str:
+    try:
+        text = _fetch(url)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return ""
+    return normalize_public_url(text.splitlines()[0] if text else "")
+
+
 def fetch_github_urls() -> list[str]:
     found: list[str] = []
-    for url in GITHUB_ENDPOINTS:
-        try:
-            text = _fetch(url)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            continue
-        clean = normalize_public_url(text.splitlines()[0] if text else "")
-        if clean and clean not in found:
-            found.append(clean)
+    with ThreadPoolExecutor(max_workers=len(GITHUB_ENDPOINTS)) as pool:
+        for clean in pool.map(_github_one, GITHUB_ENDPOINTS):
+            if clean and clean not in found:
+                found.append(clean)
     return found
 
 
@@ -187,16 +192,34 @@ def public_url_responds(url: str, timeout: float = 3) -> bool:
         return False
 
 
+def known_public_urls() -> list[str]:
+    """本机已经知道的公网地址，不访问网络。"""
+    ordered: list[str] = []
+    for url in (cached_public_url(), normalize_public_url(_read_resource("endpoint.txt"))):
+        if url and url not in ordered:
+            ordered.append(url)
+    return ordered
+
+
 def published_public_urls() -> list[str]:
     """按新鲜程度返回公网地址。还能打开的排在前面。"""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        signed_future = pool.submit(fetch_signed_url)
+        github_future = pool.submit(fetch_github_urls)
+        signed = signed_future.result()
+        github = github_future.result()
     ordered: list[str] = []
-    candidates = [fetch_signed_url(), cached_public_url(), *fetch_github_urls(), _read_resource("endpoint.txt")]
+    candidates = [signed, cached_public_url(), *github, _read_resource("endpoint.txt")]
     for url in candidates:
         clean = normalize_public_url(url)
         if clean and clean not in ordered:
             ordered.append(clean)
-    live = [url for url in ordered if public_url_responds(url)]
-    rest = [url for url in ordered if url not in live]
+    if not ordered:
+        return []
+    with ThreadPoolExecutor(max_workers=len(ordered)) as pool:
+        flags = list(pool.map(lambda url: public_url_responds(url, timeout=0.8), ordered))
+    live = [url for url, ok in zip(ordered, flags) if ok]
+    rest = [url for url, ok in zip(ordered, flags) if not ok]
     return live + rest
 
 

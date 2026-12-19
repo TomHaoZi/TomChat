@@ -19,7 +19,7 @@ macOS 和 Windows 都有安装包。下载后直接打开就能用，不必下�
 | macOS | `TomChat-macOS.zip` | 解开后打开 `TomChat.app`。第一次若提示无法验证，到「系统设置 › 隐私与安全性」里选「仍要打开」。 |
 | Windows | `TomChat-Setup.exe` | 双击安装，装好后直接打开。缺少的运行库会自动补上。若出现安全提示，选「更多信息」，再选「仍要运行」。 |
 
-完整步骤在 [docs/DOWNLOAD.md](docs/DOWNLOAD.md)。
+装好这一次之后，有新版本时打开 TomChat 就能看到更新，点「立即更新」即可，不用再重新下载安装。完整步骤在 [docs/DOWNLOAD.md](docs/DOWNLOAD.md)。
 
 ![登录页](docs/images/demo-login.png)
 

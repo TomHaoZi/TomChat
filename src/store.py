@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from src.attachments import GCM_TAG_LEN, LEGACY_PLAIN_CHUNK, cipher_len, plain_chunk_size
+from src.fileio import pread, pwrite
 from src.double_ratchet import RatchetState
 from src.prekeys import IdentityKeys, OneTimePrekey, PqOneTimePrekey, SignedPrekey
 from src.protocol import b64d, b64e, decode_group_state, encode_group_state
@@ -903,7 +904,8 @@ class ServerStore:
                 moment_id TEXT NOT NULL,
                 author TEXT NOT NULL,
                 body TEXT NOT NULL,
-                created REAL NOT NULL
+                created REAL NOT NULL,
+                reply_to TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS group_invites (
                 group_name TEXT NOT NULL,
@@ -923,6 +925,13 @@ class ServerStore:
             self.conn.execute("ALTER TABLE users ADD COLUMN pq_pub BLOB")
         if "pq_sig" not in user_cols:
             self.conn.execute("ALTER TABLE users ADD COLUMN pq_sig BLOB")
+        comment_cols = {
+            row[1] for row in self.conn.execute("PRAGMA table_info(moment_comments)")
+        }
+        if "reply_to" not in comment_cols:
+            self.conn.execute(
+                "ALTER TABLE moment_comments ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''"
+            )
         self.conn.commit()
 
     def user_exists(self, username: str) -> bool:
@@ -1377,7 +1386,7 @@ class ServerStore:
         target = directory / "data"
         fd = os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            written = os.pwrite(fd, data, index * stride)
+            written = pwrite(fd, data, index * stride)
         finally:
             os.close(fd)
         if written != len(data):
@@ -1412,7 +1421,7 @@ class ServerStore:
                 stride = self._blob_stride(blob_id, int(meta[0]), int(meta[1]))
                 fd = os.open(path, os.O_RDONLY)
                 try:
-                    data = os.pread(fd, length, index * stride)
+                    data = pread(fd, length, index * stride)
                 finally:
                     os.close(fd)
                 if len(data) == length:
@@ -1762,13 +1771,37 @@ class ServerStore:
         self.conn.commit()
         return liked
 
-    def add_comment(self, comment_id: str, moment_id: str, author: str, body: str) -> None:
+    def add_comment(
+        self,
+        comment_id: str,
+        moment_id: str,
+        author: str,
+        body: str,
+        reply_to: str = "",
+    ) -> None:
         self.conn.execute(
-            """INSERT INTO moment_comments(id, moment_id, author, body, created)
-               VALUES(?,?,?,?,?)""",
-            (comment_id, moment_id, author, body, time.time()),
+            """INSERT INTO moment_comments(id, moment_id, author, body, created, reply_to)
+               VALUES(?,?,?,?,?,?)""",
+            (comment_id, moment_id, author, body, time.time(), reply_to),
         )
         self.conn.commit()
+
+    def get_comment(self, comment_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """SELECT id, moment_id, author, body, created, reply_to
+               FROM moment_comments WHERE id=?""",
+            (comment_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row[0],
+            "moment_id": row[1],
+            "author": row[2],
+            "body": row[3],
+            "created": row[4],
+            "reply_to": row[5] or "",
+        }
 
     def moment_likes(self, moment_id: str) -> list[str]:
         rows = self.conn.execute(
@@ -1779,12 +1812,18 @@ class ServerStore:
 
     def moment_comments(self, moment_id: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            """SELECT id, author, body, created FROM moment_comments
+            """SELECT id, author, body, created, reply_to FROM moment_comments
                WHERE moment_id=? ORDER BY created""",
             (moment_id,),
         ).fetchall()
         return [
-            {"id": row[0], "author": row[1], "body": row[2], "created": row[3]}
+            {
+                "id": row[0],
+                "author": row[1],
+                "body": row[2],
+                "created": row[3],
+                "reply_to": row[4] or "",
+            }
             for row in rows
         ]
 
