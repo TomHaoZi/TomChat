@@ -38,6 +38,20 @@ def test_unknown_host_is_rejected() -> None:
     assert websocket_uri("chat.tunnl.gg", 8765) == "wss://chat.tunnl.gg"
 
 
+def test_live_public_url_moves_ahead_of_dead_ones(monkeypatch) -> None:
+    monkeypatch.setattr("src.discovery.fetch_signed_url", lambda public_key=None: "https://dead.lhr.life")
+    monkeypatch.setattr("src.discovery.cached_public_url", lambda: "https://live.lhr.life")
+    monkeypatch.setattr("src.discovery.fetch_github_url", lambda: "")
+    monkeypatch.setattr("src.discovery._read_resource", lambda name: "")
+    monkeypatch.setattr(
+        "src.discovery.public_url_responds",
+        lambda url, timeout=3: url == "https://live.lhr.life",
+    )
+    from src.discovery import published_public_urls
+
+    assert published_public_urls() == ["https://live.lhr.life", "https://dead.lhr.life"]
+
+
 def test_resolve_puts_public_first_when_lan_is_down(monkeypatch) -> None:
     monkeypatch.setattr("src.endpoints.lan_reachable", lambda timeout=0.6: False)
     monkeypatch.setattr(

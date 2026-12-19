@@ -219,7 +219,7 @@ python3 -m src.gui --user bob --password password123 --host 127.0.0.1 --port 876
 python3 -m src.gui --user carol --password password123 --host 127.0.0.1 --port 8765 --db data/carol.db --geometry 920x880+12+40
 ```
 
-不写 `--db` 时，源码运行的数据库是 `data/用户名.db`。登录窗默认连树莓派 `192.168.0.8:8765`；同一局域网不通时，再改走打包时写入的公网穿透地址。`--geometry` 是 `宽x高+横坐标+纵坐标`，方便同一块屏幕上并排看。
+不写 `--db` 时，源码运行的数据库是 `data/用户名.db`。登录窗默认连树莓派 `192.168.0.8:8765`；同一局域网不通时，客户端会查找树莓派签名发布的当前公网地址。`--geometry` 是 `宽x高+横坐标+纵坐标`，方便同一块屏幕上并排看。
 
 给别人使用时，直接发 [下载页](https://github.com/TomHaoZi/TomChat/releases/tag/desktop)，不必让对方自己打包。下面两条命令是在本机重新生成安装包。打出来的应用打开后就是 TomChat，数据写到系统的应用目录，服务器仍然是这台树莓派。
 

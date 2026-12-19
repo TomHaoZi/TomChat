@@ -163,14 +163,30 @@ def remember_public_url(url: str) -> None:
         return
 
 
+def public_url_responds(url: str, timeout: float = 3) -> bool:
+    clean = normalize_public_url(url)
+    if not clean:
+        return False
+    request = urllib.request.Request(clean, method="GET", headers={"User-Agent": "TomChat"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status == 426
+    except urllib.error.HTTPError as exc:
+        return exc.code == 426
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
 def published_public_urls() -> list[str]:
-    """按新鲜程度返回可用的公网地址。签名地址优先。"""
+    """按新鲜程度返回公网地址。还能打开的排在前面。"""
     ordered: list[str] = []
     for url in (fetch_signed_url(), cached_public_url(), fetch_github_url(), _read_resource("endpoint.txt")):
         clean = normalize_public_url(url)
         if clean and clean not in ordered:
             ordered.append(clean)
-    return ordered
+    live = [url for url in ordered if public_url_responds(url)]
+    rest = [url for url in ordered if url not in live]
+    return live + rest
 
 
 def public_websocket_uris(urls: Iterable[str] | None = None) -> list[str]:
