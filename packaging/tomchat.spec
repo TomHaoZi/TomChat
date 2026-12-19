@@ -21,6 +21,26 @@ for discovery_file in DISCOVERY_FILES:
     if discovery_file.is_file():
         datas.append((str(discovery_file), "packaging"))
 
+# Windows 上 cryptography 的 _rust.pyd 依赖这些 DLL。
+# Python 3.15 的 abi3t 扩展还要 python3t.dll，它在 abi3t-compat 目录里。
+binaries = []
+if sys.platform == "win32":
+    seen = set()
+    roots = (
+        Path(sys.base_prefix),
+        Path(sys.base_prefix) / "DLLs",
+        Path(sys.base_prefix) / "abi3t-compat",
+        Path(sys.executable).resolve().parent,
+    )
+    for folder in roots:
+        for name in ("python3.dll", "python3t.dll"):
+            path = folder / name
+            key = name.lower()
+            if key in seen or not path.is_file():
+                continue
+            seen.add(key)
+            binaries.append((str(path), "."))
+
 icon = None
 if sys.platform == "darwin" and ICON_ICNS.is_file():
     icon = str(ICON_ICNS)
@@ -32,7 +52,7 @@ elif ICON_PNG.is_file():
 a = Analysis(
     [str(ROOT / "packaging" / "launch.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=[
         "src.gui.app",

@@ -3,9 +3,11 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
+# 只用当前 PATH 上的 python。不要调用 py，否则可能拿到更新的解释器。
 $Python = "python"
-if (Get-Command py -ErrorAction SilentlyContinue) {
-  $Python = "py"
+& $Python -c "import sys; print(sys.version); raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)"
+if ($LASTEXITCODE -ne 0) {
+  throw "Windows 安装包必须用 Python 3.12 打包"
 }
 
 & $Python -m venv .venv-pack
@@ -28,7 +30,42 @@ if ($env:TOMCHAT_PUBLIC_URI) {
 
 if (Test-Path build) { Remove-Item -Recurse -Force build }
 if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+
+$PyHome = & $VenvPython -c "import sys; print(sys.base_prefix)"
+$Abi3t = Join-Path $PyHome "abi3t-compat"
+if (Test-Path $Abi3t) {
+  $env:PATH = "$Abi3t;$PyHome;$env:PATH"
+} else {
+  $env:PATH = "$PyHome;$env:PATH"
+}
 & $VenvPython -m PyInstaller --noconfirm --clean packaging\tomchat.spec
+
+$Internal = Join-Path $Root "dist\TomChat\_internal"
+foreach ($Name in @("python3.dll", "python3t.dll")) {
+  $Target = Join-Path $Internal $Name
+  if (Test-Path $Target) { continue }
+  $Sources = @(
+    (Join-Path $PyHome $Name),
+    (Join-Path $PyHome "DLLs\$Name"),
+    (Join-Path $Abi3t $Name)
+  )
+  $Found = $Sources | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if ($Found) {
+    Copy-Item $Found $Target
+  }
+}
+if (-not (Test-Path (Join-Path $Internal "python3.dll"))) {
+  throw "打包结果缺少 python3.dll，Windows 上无法加载加密模块"
+}
+$Rust = Join-Path $Internal "cryptography\hazmat\bindings\_rust.pyd"
+if (-not (Test-Path $Rust)) {
+  throw "打包结果缺少 cryptography 的 _rust.pyd"
+}
+
+$Check = Start-Process -FilePath (Join-Path $Root "dist\TomChat\TomChat.exe") -ArgumentList "--self-check" -Wait -PassThru
+if ($Check.ExitCode -ne 0) {
+  throw "打包后的 TomChat.exe 启动自检失败，退出码 $($Check.ExitCode)"
+}
 
 $Readme = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "packaging\windows-readme.txt")
 $Utf8Bom = New-Object System.Text.UTF8Encoding $true
