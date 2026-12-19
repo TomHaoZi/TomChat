@@ -15,6 +15,9 @@ DISCOVERY_FILES = (
 )
 
 datas = []
+CACERT = ROOT / "packaging" / "cacert.pem"
+if CACERT.is_file():
+    datas.append((str(CACERT), "packaging"))
 if PUBLIC_URI.is_file():
     datas.append((str(PUBLIC_URI), "packaging"))
 for discovery_file in DISCOVERY_FILES:
@@ -109,8 +112,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "TomChat",
             "CFBundleDisplayName": "TomChat",
-            "CFBundleShortVersionString": "1.2.0",
-            "CFBundleVersion": "1.2.0",
+            "CFBundleShortVersionString": "1.2.1",
+            "CFBundleVersion": "1.2.1",
             "NSHighResolutionCapable": True,
             "NSMicrophoneUsageDescription": "TomChat 需要麦克风来发送语音和通话。",
             "NSCameraUsageDescription": "TomChat 需要摄像头来进行视频通话。",

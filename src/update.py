@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -47,21 +49,71 @@ def is_newer(remote: str, local: str = APP_VERSION) -> bool:
     return bool(left) and bool(right) and left > right
 
 
-def _fetch(url: str, timeout: float = 4) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": "TomChat"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+class UpdateCheckError(Exception):
+    """清单一个都没取到。不能把这种情况说成已经是最新版本。"""
+
+
+def prepare_https() -> str:
+    """打包后的 Mac 程序找不到系统证书时，改用随应用带上的证书。"""
+    current = os.environ.get("SSL_CERT_FILE", "")
+    if current and Path(current).is_file():
+        return current
+    for candidate in _cert_candidates():
+        if candidate.is_file():
+            os.environ["SSL_CERT_FILE"] = str(candidate)
+            return str(candidate)
+    return ""
+
+
+def _cert_candidates() -> list[Path]:
+    found: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        found.append(Path(meipass) / "packaging" / "cacert.pem")
+        found.append(Path(meipass) / "cacert.pem")
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        found.append(exe.parent.parent / "Resources" / "packaging" / "cacert.pem")
+        found.append(exe.parent.parent / "Frameworks" / "packaging" / "cacert.pem")
+    found.append(Path(__file__).resolve().parent.parent / "packaging" / "cacert.pem")
+    if sys.platform == "darwin":
+        found.append(Path("/etc/ssl/cert.pem"))
+        found.append(Path("/private/etc/ssl/cert.pem"))
+    return found
+
+
+def _ssl_context() -> ssl.SSLContext:
+    cafile = prepare_https()
+    if cafile:
+        return ssl.create_default_context(cafile=cafile)
+    return ssl.create_default_context()
+
+
+def _fetch(url: str, timeout: float = 12) -> bytes:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "TomChat", "Cache-Control": "no-cache"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
         return response.read()
 
 
-def fetch_manifest() -> dict[str, Any] | None:
+def fetch_manifest() -> dict[str, Any]:
+    best: dict[str, Any] | None = None
+    stamp = str(int(time.time()))
     for url in MANIFEST_URLS:
+        query = "&" if "?" in url else "?"
         try:
-            data = json.loads(_fetch(url).decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeError):
+            data = json.loads(_fetch(f"{url}{query}t={stamp}").decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeError, ssl.SSLError):
             continue
-        if isinstance(data, dict) and parse_version(str(data.get("version") or "")):
-            return data
-    return None
+        if not isinstance(data, dict) or not parse_version(str(data.get("version") or "")):
+            continue
+        if best is None or parse_version(str(data.get("version"))) > parse_version(str(best.get("version"))):
+            best = data
+    if best is None:
+        raise UpdateCheckError("暂时检查不到更新")
+    return best
 
 
 def available_update(manifest: dict[str, Any] | None = None) -> dict[str, Any] | None:

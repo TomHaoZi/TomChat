@@ -28,6 +28,50 @@ def test_manifest_requires_newer_version_and_hash() -> None:
     assert found["version"] == "9.0.0"
 
 
+def test_fetch_manifest_keeps_the_newest_copy(monkeypatch) -> None:
+    from src import update
+
+    payloads = {
+        update.MANIFEST_URLS[0]: b'{"version":"1.1.0"}',
+        update.MANIFEST_URLS[1]: b'{"version":"1.2.1"}',
+    }
+
+    def fake_fetch(url: str, timeout: float = 12) -> bytes:
+        del timeout
+        for base, payload in payloads.items():
+            if url.startswith(base):
+                return payload
+        raise OSError("offline")
+
+    monkeypatch.setattr(update, "_fetch", fake_fetch)
+    assert update.fetch_manifest()["version"] == "1.2.1"
+
+
+def test_missing_manifest_is_not_reported_as_latest(monkeypatch) -> None:
+    from src import update
+
+    def fail(url: str, timeout: float = 12) -> bytes:
+        del url, timeout
+        raise OSError("offline")
+
+    monkeypatch.setattr(update, "_fetch", fail)
+    try:
+        update.fetch_manifest()
+    except update.UpdateCheckError as exc:
+        assert "检查不到" in str(exc)
+    else:
+        raise AssertionError("清单取不到时被当成了最新版本")
+
+
+def test_prepare_https_uses_bundled_certificates(monkeypatch) -> None:
+    from src import update
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    chosen = update.prepare_https()
+    assert chosen.endswith("cacert.pem")
+    assert Path(chosen).is_file()
+
+
 def test_download_rejects_wrong_hash(tmp_path: Path, monkeypatch) -> None:
     payload = b"tomchat-update"
     monkeypatch.setattr("src.update._fetch", lambda url, timeout=4: payload)
