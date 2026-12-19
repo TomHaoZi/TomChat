@@ -45,6 +45,13 @@ live_url() {
       return 0
     fi
   done < <(collect_urls | awk 'NF && !seen[$0]++ { urls[++n]=$0 } END { for (i=n; i>=1; i--) print urls[i] }')
+  if [[ "$(http_code http://127.0.0.1:8765/)" == "426" ]] && systemctl is-active --quiet tomchat-lhr.service; then
+    url="$(collect_urls | awk 'NF && !seen[$0]++ { urls[++n]=$0 } END { for (i=n; i>=1; i--) print urls[i] }' | head -n 1)"
+    if [[ -n "$url" ]]; then
+      printf '%s' "$url"
+      return 0
+    fi
+  fi
   return 1
 }
 

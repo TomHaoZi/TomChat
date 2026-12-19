@@ -58,6 +58,24 @@ def _url_is_live(url: str) -> bool:
         return False
 
 
+def _local_chat_up() -> bool:
+    return _url_is_live("http://127.0.0.1:8765/")
+
+
+def _tunnel_active() -> bool:
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "tomchat-lhr.service"],
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 def current_url() -> str:
     ranked: list[tuple[float, str]] = []
     seen: set[Path] = set()
@@ -74,6 +92,10 @@ def current_url() -> str:
     for _, url in ranked:
         if _url_is_live(url):
             return url
+    # 树莓派访问自己的公网域名可能失败，外面的下载用户仍然打得开。
+    # 本机聊天服务和隧道都在时，发布最新记下的地址。
+    if ranked and _local_chat_up() and _tunnel_active():
+        return ranked[0][1]
     return ""
 
 

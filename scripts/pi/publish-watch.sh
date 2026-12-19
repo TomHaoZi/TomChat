@@ -25,6 +25,10 @@ collect_urls() {
     | grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' || true
 }
 
+newest_url() {
+  collect_urls | awk 'NF && !seen[$0]++ { urls[++n]=$0 } END { for (i=n; i>=1; i--) print urls[i] }' | head -n 1
+}
+
 live_url() {
   local url seen=""
   while IFS= read -r url; do
@@ -38,6 +42,14 @@ live_url() {
       return 0
     fi
   done < <(collect_urls | awk 'NF && !seen[$0]++ { urls[++n]=$0 } END { for (i=n; i>=1; i--) print urls[i] }')
+  # 派上访问自己的公网域名可能失败。本机服务和隧道都在时，仍发布最新地址。
+  if [[ "$(http_code http://127.0.0.1:8765/)" == "426" ]] && systemctl is-active --quiet tomchat-lhr.service; then
+    url="$(newest_url)"
+    if [[ -n "$url" ]]; then
+      printf '%s' "$url"
+      return 0
+    fi
+  fi
   return 1
 }
 
