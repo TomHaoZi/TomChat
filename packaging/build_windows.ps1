@@ -62,6 +62,32 @@ if (-not (Test-Path $Rust)) {
   throw "打包结果缺少 cryptography 的 _rust.pyd"
 }
 
+# 把运行库放进程序目录。没装过这些库的电脑也能直接打开。
+$RuntimeNames = @(
+  "vcruntime140.dll",
+  "vcruntime140_1.dll",
+  "msvcp140.dll",
+  "msvcp140_1.dll",
+  "msvcp140_2.dll",
+  "concrt140.dll"
+)
+$RuntimeDirs = @(
+  $Internal,
+  (Join-Path $Internal "cryptography\hazmat\bindings")
+)
+foreach ($Name in $RuntimeNames) {
+  $Source = Join-Path $env:SystemRoot "System32\$Name"
+  if (-not (Test-Path $Source)) { continue }
+  foreach ($Dir in $RuntimeDirs) {
+    Copy-Item $Source (Join-Path $Dir $Name) -Force
+  }
+}
+foreach ($Name in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "python3.dll")) {
+  if (-not (Test-Path (Join-Path $Internal $Name))) {
+    throw "打包结果缺少 $Name"
+  }
+}
+
 $Check = Start-Process -FilePath (Join-Path $Root "dist\TomChat\TomChat.exe") -ArgumentList "--self-check" -Wait -PassThru
 if ($Check.ExitCode -ne 0) {
   throw "打包后的 TomChat.exe 启动自检失败，退出码 $($Check.ExitCode)"
@@ -73,6 +99,14 @@ $Utf8Bom = New-Object System.Text.UTF8Encoding $true
 
 New-Item -ItemType Directory -Force -Path dist\release | Out-Null
 Compress-Archive -Path dist\TomChat -DestinationPath dist\release\TomChat-Windows.zip -Force
+
+$Redist = Join-Path $Root "packaging\vc_redist.x64.exe"
+if (-not (Test-Path $Redist)) {
+  Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $Redist
+}
+if (-not (Test-Path $Redist)) {
+  throw "没有下载到运行库安装程序"
+}
 
 $IsccCandidates = @(
   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

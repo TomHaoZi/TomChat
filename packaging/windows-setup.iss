@@ -8,10 +8,10 @@ AppId={{7C3E9A21-4B68-4F0D-9E15-A1C0B7D84E26}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=TomChat
-DefaultDirName={localappdata}\Programs\TomChat
+DefaultDirName={autopf}\TomChat
 DefaultGroupName=TomChat
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 OutputDir=..\dist\release
 OutputBaseFilename=TomChat-Setup
 SetupIconFile=TomChat.ico
@@ -31,10 +31,25 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 
 [Files]
 Source: "..\dist\TomChat\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\packaging\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]
 Name: "{group}\TomChat"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\TomChat"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "正在安装缺少的运行库..."; Check: NeedsVCRedist; Flags: waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "打开 TomChat"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function NeedsVCRedist: Boolean;
+var
+  Installed: Cardinal;
+begin
+  Result := True;
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) then
+  begin
+    if Installed = 1 then
+      Result := False;
+  end;
+end;
