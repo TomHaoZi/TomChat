@@ -16,8 +16,10 @@ mkdir -p "$DATA" "$ROOT/scripts/pi"
 if [[ "$SRC_DIR" != "$ROOT" ]]; then
   install -m 755 "$SRC_DIR/scripts/pi/lhr-tunnel.sh" "$ROOT/scripts/pi/lhr-tunnel.sh"
   install -m 755 "$SRC_DIR/scripts/pi/watch-tunnel.sh" "$ROOT/scripts/pi/watch-tunnel.sh"
+  install -m 755 "$SRC_DIR/scripts/pi/publish-watch.sh" "$ROOT/scripts/pi/publish-watch.sh"
   install -m 755 "$SRC_DIR/scripts/pi/publish-endpoint.py" "$ROOT/scripts/pi/publish-endpoint.py"
 fi
+chmod 755 "$ROOT/scripts/pi/lhr-tunnel.sh" "$ROOT/scripts/pi/watch-tunnel.sh" "$ROOT/scripts/pi/publish-watch.sh"
 install -m 755 "$ROOT/scripts/pi/lhr-tunnel.sh" /usr/local/bin/tomchat-lhr.sh
 
 if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
@@ -48,6 +50,8 @@ sed -i "s|TOMCHAT_PUBLIC_URL_FILE=/var/lib/tomchat/public-url.txt|TOMCHAT_PUBLIC
 
 install -m 644 "$SRC_DIR/scripts/pi/tomchat-watch.service" /etc/systemd/system/tomchat-watch.service
 install -m 644 "$SRC_DIR/scripts/pi/tomchat-watch.timer" /etc/systemd/system/tomchat-watch.timer
+sed -e "s|/opt/tomchat|${ROOT}|g" "$SRC_DIR/scripts/pi/tomchat-publish.service" > /etc/systemd/system/tomchat-publish.service
+chmod 644 /etc/systemd/system/tomchat-publish.service
 
 mkdir -p /etc/systemd/system/tomchat-lhr.service.d
 cat > /etc/systemd/system/tomchat-lhr.service.d/restart.conf << 'EOF'
@@ -60,9 +64,10 @@ RestartSec=3
 EOF
 
 systemctl daemon-reload
-systemctl enable tomchat.service tomchat-lhr.service tomchat-watch.timer
+systemctl enable tomchat.service tomchat-lhr.service tomchat-watch.timer tomchat-publish.service
 systemctl restart tomchat.service
 systemctl restart tomchat-lhr.service
+systemctl enable --now tomchat-publish.service
 systemctl enable --now tomchat-watch.timer
 
 bash "$SRC_DIR/scripts/pi/harden.sh"

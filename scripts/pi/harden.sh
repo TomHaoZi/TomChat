@@ -84,6 +84,9 @@ systemctl enable ssh.service tomchat.service
 if systemctl list-unit-files --no-legend tomchat-watch.timer 2>/dev/null | grep -q '^tomchat-watch.timer'; then
   systemctl enable --now tomchat-watch.timer
 fi
+if systemctl list-unit-files --no-legend tomchat-publish.service 2>/dev/null | grep -q '^tomchat-publish.service'; then
+  systemctl enable --now tomchat-publish.service
+fi
 
 systemctl daemon-reload
 systemctl restart tomchat.service

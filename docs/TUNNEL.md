@@ -24,19 +24,20 @@ localhost.run 的免费地址不是固定域名。隧道重连、服务重启，
 
 所以不要把某一次看到的穿透地址写死在安装包里。树莓派拿到新地址后会签名发布，客户端登录时自己取回。
 
-当前地址由隧道脚本在拿到新域名时写入文件。这台正在运行的树莓派上，文件是：
+当前地址由隧道脚本在拿到新域名时写入文件。这台树莓派上两处都会更新：
 
 ```text
 /home/study222/tomchat-public-url.txt
+/var/lib/tomchat/public-url.txt
 ```
 
 在树莓派上可以这样看：
 
 ```bash
-cat /home/study222/tomchat-public-url.txt
+cat /var/lib/tomchat/public-url.txt
 ```
 
-仓库里的 `scripts/pi/lhr-tunnel.service` 把文件写到 `/var/lib/tomchat/public-url.txt`。这台派当前实际跑的是 `/usr/local/bin/tomchat-lhr.sh`，所以以家里这个文件为准。`/var/lib/tomchat/public-url.txt` 现在还不存在。
+`tomchat-publish` 会反复确认这个地址还能打开，再签名发布到 ntfy。地址轮换后，客户端下一次登录或重连会取回新地址。免费穿透的域名本身仍可能变化，固定不变的是局域网地址 `192.168.0.8`。
 
 如果两个文件都没有，就看隧道日志里最新的地址：
 

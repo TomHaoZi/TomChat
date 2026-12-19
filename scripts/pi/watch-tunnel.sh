@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 聊天服务或穿透断了就拉起来，并把当前公网地址重新签名发布。
-# 开机后先等服务和隧道自己起来。旧地址失效时先等新地址，不要马上重启隧道。
+# 聊天服务停了就拉起来。公网地址失效时，先找日志里的新地址。
+# 只有隧道进程不在，或者等过之后仍然没有任何可用地址，才重启穿透。
 set -euo pipefail
 
 DATA="${TOMCHAT_DATA:-/var/lib/tomchat}"
@@ -10,19 +10,7 @@ PYTHON="${TOMCHAT_PYTHON:-/opt/tomchat/.venv/bin/python}"
 PUBLISH="${TOMCHAT_PUBLISH:-/opt/tomchat/scripts/pi/publish-endpoint.py}"
 
 http_code() {
-  local url="$1"
-  curl -sS -o /dev/null -m 12 -w '%{http_code}' "$url" || true
-}
-
-read_url() {
-  local url=""
-  if [[ -f "$URL_FILE" ]]; then
-    url="$(grep -oE 'https://[^[:space:]]+' "$URL_FILE" | tail -n 1 || true)"
-  fi
-  if [[ -z "$url" && -f "$HOME_URL" ]]; then
-    url="$(grep -oE 'https://[^[:space:]]+' "$HOME_URL" | tail -n 1 || true)"
-  fi
-  printf '%s' "$url"
+  curl -sS -o /dev/null -m 12 -w '%{http_code}' "$1" || true
 }
 
 service_age() {
@@ -37,23 +25,50 @@ service_age() {
   awk -v now="$now" -v started="$started" 'BEGIN { printf "%d", now - (started / 1000000) }'
 }
 
+collect_urls() {
+  local file url
+  for file in "$URL_FILE" "$HOME_URL" "$DATA/public-url.txt"; do
+    [[ -f "$file" ]] || continue
+    url="$(grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' "$file" | tail -n 1 || true)"
+    [[ -n "$url" ]] && printf '%s\n' "$url"
+  done
+  journalctl -u tomchat-lhr.service -n 80 --no-pager -o cat 2>/dev/null \
+    | grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' || true
+}
+
+live_url() {
+  local url
+  while IFS= read -r url; do
+    [[ -n "$url" ]] || continue
+    if [[ "$(http_code "$url")" == "426" ]]; then
+      printf '%s' "$url"
+      return 0
+    fi
+  done < <(collect_urls | awk 'NF && !seen[$0]++ { urls[++n]=$0 } END { for (i=n; i>=1; i--) print urls[i] }')
+  return 1
+}
+
+remember() {
+  local url="$1"
+  mkdir -p "$DATA"
+  printf '%s\n' "$url" > "$URL_FILE"
+  chown tomchat:tomchat "$URL_FILE" 2>/dev/null || true
+  if [[ -d /home/study222 ]]; then
+    printf '%s\n' "$url" > "$HOME_URL" 2>/dev/null || true
+  fi
+}
+
+publish() {
+  local url="$1"
+  if [[ -n "$url" && -x "$PYTHON" && -f "$PUBLISH" ]]; then
+    "$PYTHON" "$PUBLISH" >/dev/null || true
+  fi
+}
+
 wait_local() {
   local _ code
   for _ in $(seq 1 30); do
     code="$(http_code http://127.0.0.1:8765/)"
-    if [[ "$code" == "426" ]]; then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
-}
-
-wait_public() {
-  local url="$1"
-  local _ code
-  for _ in $(seq 1 8); do
-    code="$(http_code "$url")"
     if [[ "$code" == "426" ]]; then
       return 0
     fi
@@ -74,47 +89,46 @@ if ! systemctl is-active --quiet tomchat-lhr.service; then
   systemctl restart tomchat-lhr.service || true
 fi
 
-url="$(read_url)"
+url=""
+if url="$(live_url)"; then
+  remember "$url"
+  publish "$url"
+  exit 0
+fi
+
 lhr_age="$(service_age tomchat-lhr.service)"
-# 隧道刚起来时，文件里可能还是上一次的旧地址。先等新地址写进来。
-if [[ "$lhr_age" -lt 90 ]]; then
+# 隧道刚起来，或地址刚轮换时，先等新地址出现。不要马上重启。
+if [[ "$lhr_age" -lt 120 ]]; then
   for _ in $(seq 1 20); do
-    url="$(read_url)"
-    if [[ -n "$url" ]] && wait_public "$url"; then
-      break
+    if url="$(live_url)"; then
+      remember "$url"
+      publish "$url"
+      exit 0
     fi
-    sleep 2
+    sleep 3
   done
 fi
 
-url="$(read_url)"
-need_restart=0
-if ! systemctl is-active --quiet tomchat-lhr.service; then
-  need_restart=1
-elif [[ -z "$url" ]]; then
-  if [[ "$lhr_age" -ge 90 ]]; then
-    need_restart=1
+# 再给正在运行的隧道一点时间。一次检查失败不够重启。
+for _ in $(seq 1 6); do
+  if url="$(live_url)"; then
+    remember "$url"
+    publish "$url"
+    exit 0
   fi
-elif ! wait_public "$url"; then
-  # 连续检查都失败才重启，避免一次超时把还能用的隧道打断。
-  need_restart=1
+  sleep 3
+done
+
+if systemctl is-active --quiet tomchat-lhr.service && [[ "$lhr_age" -lt 180 ]]; then
+  exit 0
 fi
 
-if [[ "$need_restart" -eq 1 ]]; then
-  systemctl restart tomchat-lhr.service || true
-  for _ in $(seq 1 25); do
-    url="$(read_url)"
-    if [[ -n "$url" ]] && wait_public "$url"; then
-      break
-    fi
-    sleep 2
-  done
-fi
-
-url="$(read_url)"
-if [[ -n "$url" && "$(http_code "$url")" == "426" && -x "$PYTHON" && -f "$PUBLISH" ]]; then
-  if [[ "$url" != "$(tr -d '\n' < "$URL_FILE" 2>/dev/null || true)" ]]; then
-    printf '%s\n' "$url" > "$URL_FILE"
+systemctl restart tomchat-lhr.service || true
+for _ in $(seq 1 25); do
+  if url="$(live_url)"; then
+    remember "$url"
+    publish "$url"
+    exit 0
   fi
-  "$PYTHON" "$PUBLISH" >/dev/null || true
-fi
+  sleep 2
+done

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -35,13 +36,44 @@ def load_private_key() -> Ed25519PrivateKey:
     return Ed25519PrivateKey.from_private_bytes(raw)
 
 
+def _urls_in(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    found: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        text = line.strip().rstrip("/")
+        if text.startswith("https://"):
+            found.append(text)
+    return found
+
+
+def _url_is_live(url: str) -> bool:
+    request = urllib.request.Request(url, method="GET", headers={"User-Agent": "TomChat"})
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            return response.status == 426
+    except urllib.error.HTTPError as exc:
+        return exc.code == 426
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
 def current_url() -> str:
+    ranked: list[tuple[float, str]] = []
+    seen: set[Path] = set()
     for path in URL_FILES:
-        if not path.is_file():
+        resolved = path
+        if resolved in seen or not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8").strip().splitlines()
-        if text and text[0].startswith("https://"):
-            return text[0].strip().rstrip("/")
+        seen.add(resolved)
+        urls = _urls_in(path)
+        if not urls:
+            continue
+        ranked.append((path.stat().st_mtime, urls[-1]))
+    ranked.sort(reverse=True)
+    for _, url in ranked:
+        if _url_is_live(url):
+            return url
     return ""
 
 
