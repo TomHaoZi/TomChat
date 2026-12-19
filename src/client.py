@@ -74,6 +74,7 @@ from src.attachments import (
 )
 from src.fileio import pwrite
 from src.direct_call import DIRECT_WAIT, DirectCall
+from src.direct_file import DirectFileOffer, clean_direct, receive_direct
 from src.voice import (
     MAX_VOICE_MS,
     MIN_VOICE_MS,
@@ -1592,23 +1593,12 @@ class ChatEngine:
             self.store.save_media_meta(blob, dict(record["meta"]))
             self.store.save_file_cache(blob, dict(record["meta"]))
         if not record.get("uploaded"):
-            self.store.save_file_job(local_id, record)
-            try:
-                await self._upload_file(record)
-            except ProtocolError as exc:
-                if "对方不在线" not in str(exc):
-                    raise
-                record["waiting"] = True
-                self.store.save_file_job(local_id, record)
-                if not record.get("logged_wait"):
-                    self.store.add_history(conv_key, "系统", "对方不在线，文件会在对方上线后发送")
-                    record["logged_wait"] = True
-                    self.store.save_file_job(local_id, record)
-                return "对方不在线，文件会在对方上线后发送"
-            record["uploaded"] = True
-            record["waiting"] = False
-            record["history"] = self._file_history_body(record)
-        elif not record.get("history"):
+            await self._ensure_file_digest(record)
+            if record.get("media") or record.get("sealed"):
+                blob = str(record["meta"]["id"])
+                self.store.save_media_meta(blob, dict(record["meta"]))
+                self.store.save_file_cache(blob, dict(record["meta"]))
+        if not record.get("history") or record["meta"].get("sha256"):
             record["history"] = self._file_history_body(record)
         self.store.save_file_job(local_id, record)
         self.store.save_message_status(local_id, conv_key, str(record["history"]), "sending")
@@ -1616,19 +1606,72 @@ class ChatEngine:
             self.store.add_history(conv_key, self.username, str(record["history"]))
             record["logged"] = True
             self.store.save_file_job(local_id, record)
-        delivered = 0
+        offer: DirectFileOffer | None = None
         try:
-            for other in recipients:
-                await self._deliver_file_envelope(other, record)
-                delivered += 1
-        except Exception:
-            if target_group:
-                self.store.add_history(
-                    conv_key,
-                    "系统",
-                    f"文件仅送达 {delivered}/{len(recipients)} 人，可稍后重试",
+            peer_online = any(name in self.online_users for name in recipients)
+            if not record.get("uploaded") and not peer_online:
+                try:
+                    await self._upload_file(record)
+                except ProtocolError as exc:
+                    if "对方不在线" not in str(exc):
+                        raise
+                    record["waiting"] = True
+                    self.store.save_file_job(local_id, record)
+                    if not record.get("logged_wait"):
+                        self.store.add_history(conv_key, "系统", "对方不在线，文件会在对方上线后发送")
+                        record["logged_wait"] = True
+                        self.store.save_file_job(local_id, record)
+                    return "对方不在线，文件会在对方上线后发送"
+                record["uploaded"] = True
+                record["waiting"] = False
+                self.store.save_file_job(local_id, record)
+            if not record.get("uploaded"):
+                offer = DirectFileOffer(
+                    bytes.fromhex(str(record["meta"]["id"])),
+                    meta_from_dict(record["meta"]).key,
+                    int(record["meta"]["chunks"]),
+                    self._cipher_reader(record),
                 )
-            raise
+                await offer.start()
+                record["direct"] = offer.info()
+                self.store.save_file_job(local_id, record)
+            delivered = 0
+            try:
+                for other in recipients:
+                    await self._deliver_file_envelope(other, record)
+                    delivered += 1
+            except Exception:
+                if target_group:
+                    self.store.add_history(
+                        conv_key,
+                        "系统",
+                        f"文件仅送达 {delivered}/{len(recipients)} 人，可稍后重试",
+                    )
+                raise
+            if not record.get("uploaded"):
+                direct_done = False
+                if offer is not None:
+                    direct_done = await offer.wait_for(len(recipients))
+                if not direct_done:
+                    try:
+                        await self._upload_file(record)
+                    except ProtocolError as exc:
+                        if "对方不在线" not in str(exc):
+                            raise
+                        record["waiting"] = True
+                        self.store.save_file_job(local_id, record)
+                        if not record.get("logged_wait"):
+                            self.store.add_history(conv_key, "系统", "对方不在线，文件会在对方上线后发送")
+                            record["logged_wait"] = True
+                            self.store.save_file_job(local_id, record)
+                        return "对方不在线，文件会在对方上线后发送"
+                record["uploaded"] = True
+                record["waiting"] = False
+                record.pop("direct", None)
+                self.store.save_file_job(local_id, record)
+        finally:
+            if offer is not None:
+                await offer.close()
         size = max(int(record["meta"]["size"]), 1)
         self._progress(local_id, size, size)
         return str(record["history"])
@@ -1924,6 +1967,9 @@ class ChatEngine:
             }
             if record.get("voice"):
                 inner_body["voice"] = record["voice"]
+            direct = clean_direct(record.get("direct"))
+            if direct is not None:
+                inner_body["direct"] = direct
             inner = json.dumps(
                 inner_body,
                 ensure_ascii=False,
@@ -2070,13 +2116,10 @@ class ChatEngine:
                 "caption": text,
                 "logged": False,
                 "voice": extra.get("voice"),
+                "direct": extra.get("direct"),
             }
-            try:
-                await self._accept_incoming(record)
-            except AttachmentError:
-                self._fail(sender, verified_group, "GCM 失败")
-            except Exception:
-                self._fail(sender, verified_group, "文件下载失败")
+            task = asyncio.create_task(self._receive_file_task(sender, verified_group, record))
+            self._tasks.append(task)
             return
         who = "系统" if verified_kind == "group_meta" else sender
         self.store.add_history(conv, who, text)
@@ -2114,6 +2157,16 @@ class ChatEngine:
                 self._fail(str(record.get("sender") or ""), record.get("group"), "GCM 失败")
             except Exception:
                 self.last_error = "文件下载将在下次连接重试"
+
+    async def _receive_file_task(
+        self, sender: str, group: str | None, record: dict[str, Any]
+    ) -> None:
+        try:
+            await self._accept_incoming(record)
+        except AttachmentError:
+            self._fail(sender, group, "GCM 失败")
+        except Exception:
+            self._fail(sender, group, "文件下载失败")
 
     async def _accept_incoming(self, record: dict[str, Any]) -> None:
         """同一份文件只下载一次。登录补拉和实时信封可能撞在一起。"""
@@ -2180,12 +2233,14 @@ class ChatEngine:
             )
         )
         try:
+            direct_ok = await self._download_direct(record, meta, local_id, media, partial)
             if media:
-                await self._download_to_cache(meta, local_id)
+                if not direct_ok:
+                    await self._download_to_cache(meta, local_id)
                 packed = meta_to_dict(meta)
                 self.store.save_media_meta(blob_id, packed)
                 self.store.save_file_cache(blob_id, packed)
-            else:
+            elif not direct_ok:
                 await self._download_file(meta, partial, local_id)
         except AttachmentError:
             if media:
@@ -2281,6 +2336,118 @@ class ChatEngine:
                     conv=conv,
                 )
             )
+
+    async def _ensure_file_digest(self, record: dict[str, Any]) -> None:
+        meta = meta_from_dict(record["meta"])
+        if meta.sha256 != b"\x00" * 32:
+            return
+        src = attachment_root(self.store.path) / str(record["rel"])
+        if not src.is_file():
+            raise ProtocolError("文件不存在")
+        digest = await asyncio.to_thread(hash_file, src)
+        record["meta"]["sha256"] = b64e(digest)
+
+    def _cipher_reader(self, record: dict[str, Any]):
+        meta = meta_from_dict(record["meta"])
+        if record.get("sealed"):
+            folder = resolve_rel(self.store.path, str(record["rel"]))
+
+            def read_sealed(index: int) -> bytes:
+                blob = (folder / str(index)).read_bytes()
+                if len(blob) != cipher_len(meta.size, meta.chunks, index):
+                    raise ProtocolError("加密缓存损坏")
+                return blob
+
+            return read_sealed
+        src = attachment_root(self.store.path) / str(record["rel"])
+
+        def read_plain(index: int) -> bytes:
+            fd = os.open(src, os.O_RDONLY)
+            try:
+                piece = read_plain_chunk(fd, meta, index)
+            finally:
+                os.close(fd)
+            return encrypt_chunk(meta, index, piece)
+
+        return read_plain
+
+    async def _download_direct(
+        self,
+        record: dict[str, Any],
+        meta: Any,
+        local_id: str,
+        media: bool,
+        partial: Path,
+    ) -> bool:
+        direct = clean_direct(record.get("direct"))
+        if direct is None:
+            return False
+        blob_id = meta.file_id.hex()
+        if media:
+            folder = attachment_root(self.store.path) / "cipher" / blob_id
+            if folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+
+            def store_chunk(index: int, ciphertext: bytes) -> int:
+                piece = decrypt_chunk(meta, index, ciphertext)
+                (folder / str(index)).write_bytes(bytes(ciphertext))
+                return len(piece)
+
+            async def write_chunk(index: int, ciphertext: bytes) -> None:
+                written = await asyncio.to_thread(store_chunk, index, ciphertext)
+                self._progress(local_id, min(meta.size, (index + 1) * max(1, meta.size // max(meta.chunks, 1))), max(meta.size, 1))
+                del written
+        else:
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            with partial.open("wb") as handle:
+                handle.truncate(meta.size)
+            out = os.open(partial, os.O_RDWR)
+
+            def write_piece(index: int, ciphertext: bytes) -> int:
+                piece = decrypt_chunk(meta, index, ciphertext)
+                pwrite(out, piece, index * plain_chunk_size(meta.size, meta.chunks))
+                return len(piece)
+
+            async def write_chunk(index: int, ciphertext: bytes) -> None:
+                await asyncio.to_thread(write_piece, index, ciphertext)
+                self._progress(local_id, min(meta.size, (index + 1) * max(1, meta.size // max(meta.chunks, 1))), max(meta.size, 1))
+
+        try:
+            await receive_direct(direct, meta.file_id, meta.key, meta.chunks, write_chunk)
+            if media:
+                def verify_cache() -> None:
+                    digest = hashlib.sha256()
+                    total = 0
+                    folder = attachment_root(self.store.path) / "cipher" / blob_id
+                    for index in range(meta.chunks):
+                        ciphertext = (folder / str(index)).read_bytes()
+                        piece = decrypt_chunk(meta, index, ciphertext)
+                        digest.update(piece)
+                        total += len(piece)
+                    if digest.digest() != meta.sha256 or total != meta.size:
+                        raise AttachmentError("摘要不一致")
+
+                await asyncio.to_thread(verify_cache)
+            else:
+                os.close(out)
+                out = -1
+                digest = await asyncio.to_thread(hash_file, partial)
+                if digest != meta.sha256 or partial.stat().st_size != meta.size:
+                    raise AttachmentError("摘要不一致")
+            self._progress(local_id, max(meta.size, 1), max(meta.size, 1))
+            return True
+        except AttachmentError:
+            raise
+        except Exception:
+            if media:
+                shutil.rmtree(attachment_root(self.store.path) / "cipher" / blob_id, ignore_errors=True)
+            else:
+                partial.unlink(missing_ok=True)
+            return False
+        finally:
+            if not media and "out" in locals() and out >= 0:
+                os.close(out)
 
     async def _download_to_cache(self, meta: Any, local_id: str) -> None:
         """图片、视频和语音只把密文分片留在 cipher/。摘要在内存里按顺序核对。"""
@@ -2559,11 +2726,13 @@ class ChatEngine:
             file_payload = inner.get("file")
             voice = None
             call = None
+            direct = None
             if verified_kind == "file":
                 if not isinstance(file_payload, dict):
                     raise ValueError
                 file_meta = meta_from_dict(file_payload)
                 voice = read_voice(inner.get("voice"), file_meta.mime) if "voice" in inner else None
+                direct = clean_direct(inner.get("direct"))
             elif file_payload is not None:
                 raise ValueError
             if verified_kind == "call":
@@ -2608,6 +2777,7 @@ class ChatEngine:
             "privacy": privacy,
             "voice": voice,
             "call": call,
+            "direct": direct if verified_kind == "file" else None,
         }
 
     def _apply_social(self, msg: dict[str, Any]) -> None:

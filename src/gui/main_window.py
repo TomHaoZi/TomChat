@@ -3021,7 +3021,9 @@ class MainWindow(QMainWindow):
             return
         sink = QAudioSink(device, fmt, self)
         sink.start(buffer)
-        if sink.error() != QAudio.Error.NoError:
+        from src.gui.mic import audio_ok
+
+        if not audio_ok(sink.error()):
             sink.stop()
             self.show_toast("语音播放失败", error=True)
             return
@@ -3046,7 +3048,9 @@ class MainWindow(QMainWindow):
 
             state = sink.state()
             idle = state == QAudio.State.IdleState
-            failed = sink.error() != QAudio.Error.NoError
+            from src.gui.mic import audio_ok
+
+            failed = not audio_ok(sink.error())
             heard = int(sink.processedUSecs())
         except Exception:
             self._stop_voice_playback()

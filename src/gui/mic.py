@@ -1,0 +1,201 @@
+"""打开麦克风。
+
+电脑上的麦克风经常不接受 16kHz。这里改用设备自己支持的格式，
+再收成语音消息和通话需要的 16kHz 单声道。
+"""
+
+from __future__ import annotations
+
+import array
+import sys
+
+from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
+
+VOICE_RATE = 16000
+
+
+def audio_ok(error) -> bool:
+    """PySide6 里 Error.NoError 和 error() 的返回值用 != 比较会误判。"""
+    value = getattr(error, "value", error)
+    try:
+        return int(value) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def request_microphone() -> None:
+    app = QCoreApplication.instance()
+    if app is None or not hasattr(Qt, "PermissionStatus"):
+        return
+    try:
+        from PySide6.QtCore import QMicrophonePermission
+    except Exception:
+        return
+    permission = QMicrophonePermission()
+    status = app.checkPermission(permission)
+    if status == Qt.PermissionStatus.Undetermined:
+        app.requestPermission(permission, lambda _status: None)
+
+
+def microphone_denied() -> bool:
+    app = QCoreApplication.instance()
+    if app is None:
+        return False
+    try:
+        from PySide6.QtCore import QMicrophonePermission
+    except Exception:
+        return False
+    return app.checkPermission(QMicrophonePermission()) == Qt.PermissionStatus.Denied
+
+
+def open_microphone() -> tuple[QAudioSource, object, QAudioFormat] | str:
+    request_microphone()
+    devices = [device for device in QMediaDevices.audioInputs() if not device.isNull()]
+    default = QMediaDevices.defaultAudioInput()
+    ordered = []
+    if not default.isNull():
+        ordered.append(default)
+    for device in devices:
+        if device not in ordered:
+            ordered.append(device)
+    if not ordered:
+        return _open_failure("没有找到麦克风")
+    last_error = "麦克风打不开"
+    for device in ordered:
+        for fmt in _formats_for(device):
+            source = QAudioSource(device, fmt)
+            io = source.start()
+            if io is None or not audio_ok(source.error()):
+                source.stop()
+                last_error = "麦克风打不开"
+                continue
+            return source, io, fmt
+        if not _formats_for(device):
+            last_error = "麦克风不支持录音所需的格式"
+    return _open_failure(last_error)
+
+
+def _open_failure(fallback: str) -> str:
+    if microphone_denied():
+        if sys.platform == "darwin":
+            return "请在系统设置的隐私与安全性里允许 TomChat 使用麦克风"
+        return "系统没有允许 TomChat 使用麦克风"
+    return fallback
+
+
+def _formats_for(device) -> list[QAudioFormat]:
+    found: list[QAudioFormat] = []
+
+    def add(fmt: QAudioFormat) -> None:
+        if fmt.sampleRate() <= 0 or fmt.channelCount() <= 0:
+            return
+        key = (fmt.sampleRate(), fmt.channelCount(), fmt.sampleFormat())
+        if any((item.sampleRate(), item.channelCount(), item.sampleFormat()) == key for item in found):
+            return
+        found.append(fmt)
+
+    wanted = QAudioFormat()
+    wanted.setSampleRate(VOICE_RATE)
+    wanted.setChannelCount(1)
+    wanted.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+    if device.isFormatSupported(wanted):
+        add(wanted)
+    preferred = device.preferredFormat()
+    add(preferred)
+    for rate in (48000, 44100, 32000, 24000, 16000):
+        for channels in (1, 2):
+            for sample in (
+                QAudioFormat.SampleFormat.Int16,
+                QAudioFormat.SampleFormat.Float,
+                QAudioFormat.SampleFormat.Int32,
+            ):
+                fmt = QAudioFormat()
+                fmt.setSampleRate(rate)
+                fmt.setChannelCount(channels)
+                fmt.setSampleFormat(sample)
+                if device.isFormatSupported(fmt):
+                    add(fmt)
+    return found
+
+
+def to_voice_pcm(raw: bytes, fmt: QAudioFormat) -> bytes:
+    """把采集到的音频收成 16kHz、单声道、16 位。"""
+    if not raw:
+        return b""
+    channels = max(1, fmt.channelCount())
+    rate = fmt.sampleRate() or VOICE_RATE
+    samples = _decode(raw, fmt.sampleFormat(), channels)
+    if not samples:
+        return b""
+    if rate != VOICE_RATE:
+        samples = _resample(samples, rate, VOICE_RATE)
+    out = array.array("h")
+    for sample in samples:
+        if sample > 32767:
+            sample = 32767
+        elif sample < -32768:
+            sample = -32768
+        out.append(int(sample))
+    return out.tobytes()
+
+
+def _decode(raw: bytes, sample_format, channels: int) -> list[int]:
+    if sample_format == QAudioFormat.SampleFormat.Int16:
+        usable = len(raw) - (len(raw) % (2 * channels))
+        values = array.array("h")
+        values.frombytes(raw[:usable])
+        if sys.byteorder != "little":
+            values.byteswap()
+        return _downmix(values, channels)
+    if sample_format == QAudioFormat.SampleFormat.Int32:
+        usable = len(raw) - (len(raw) % (4 * channels))
+        values = array.array("i")
+        values.frombytes(raw[:usable])
+        if sys.byteorder != "little":
+            values.byteswap()
+        mono = _downmix(values, channels)
+        return [int(item / 65536) for item in mono]
+    if sample_format == QAudioFormat.SampleFormat.Float:
+        usable = len(raw) - (len(raw) % (4 * channels))
+        values = array.array("f")
+        values.frombytes(raw[:usable])
+        if sys.byteorder != "little":
+            values.byteswap()
+        mono = _downmix(values, channels)
+        return [int(max(-1.0, min(1.0, float(item))) * 32767) for item in mono]
+    if sample_format == QAudioFormat.SampleFormat.UInt8:
+        usable = len(raw) - (len(raw) % channels)
+        values = [byte - 128 for byte in raw[:usable]]
+        mono = _downmix(values, channels)
+        return [int(item) * 256 for item in mono]
+    return []
+
+
+def _downmix(values, channels: int) -> list[int]:
+    if channels <= 1:
+        return [int(item) for item in values]
+    mono: list[int] = []
+    for index in range(0, len(values) - channels + 1, channels):
+        total = 0
+        for channel in range(channels):
+            total += int(values[index + channel])
+        mono.append(int(total / channels))
+    return mono
+
+
+def _resample(samples: list[int], src_rate: int, dst_rate: int) -> list[int]:
+    if src_rate <= 0 or not samples:
+        return samples
+    count = max(1, int(len(samples) * dst_rate / src_rate))
+    if count == len(samples):
+        return samples
+    out: list[int] = []
+    last = len(samples) - 1
+    for index in range(count):
+        pos = index * src_rate / dst_rate
+        left = int(pos)
+        right = min(last, left + 1)
+        frac = pos - left
+        out.append(int(samples[left] * (1 - frac) + samples[right] * frac))
+    return out

@@ -350,9 +350,9 @@ class EngineWorker(QThread):
         elif action == "send":
             await self._send(payload)
         elif action == "send_file":
-            await self._send_file(payload)
+            self._spawn_send(action, payload, self._send_file)
         elif action == "send_voice":
-            await self._send_voice(payload)
+            self._spawn_send(action, payload, self._send_voice)
         elif action == "call_invite":
             await engine.call_invite(str(payload["peer"]), video=bool(payload.get("video")))
             self.actionResult.emit(action, True, engine.call_view())
@@ -584,6 +584,18 @@ class EngineWorker(QThread):
         engine.store.update_message_status(local_id, "accepted")
         self.messageState.emit(local_id, "accepted", "")
         self.snapshot.emit(self._snapshot())
+
+    def _spawn_send(self, action: str, payload: dict[str, Any], handler) -> None:
+        async def run() -> None:
+            try:
+                await handler(payload)
+            except Exception as exc:
+                local_id = str(payload.get("local_id", ""))
+                if self.engine is not None:
+                    self.engine.store.update_message_status(local_id, "failed")
+                self.messageState.emit(local_id, "failed", str(exc))
+
+        asyncio.create_task(run())
 
     async def _send_file(self, payload: dict[str, Any]) -> None:
         assert self.engine is not None

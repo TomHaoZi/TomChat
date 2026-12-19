@@ -1,0 +1,401 @@
+"""文件的用户直连。
+
+文件钥匙仍只放在棘轮信封里。双方先按通话同样的办法打洞，
+能连上就直接传密文分片，不再经过服务器。连不上时由调用方改走原来的转发。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import os
+import socket
+import struct
+import time
+from collections.abc import Awaitable, Callable
+
+from src.direct_call import local_ipv4, parse_candidate, parse_stun_mapped, stun_request, STUN_SERVERS
+
+FILE_MAGIC = b"ECF1"
+PUNCH_MAGIC = b"EFP1"
+DATA_MAGIC = b"EFD1"
+ACK_MAGIC = b"EFA1"
+HELLO_MAGIC = b"EFH1"
+TOKEN_LEN = 16
+CONNECT_WAIT = 1.6
+UDP_WAIT = 1.8
+CHUNK_LIMIT = 8 * 1024 * 1024 + 64
+
+ChunkReader = Callable[[int], bytes]
+ChunkWriter = Callable[[int, bytes], Awaitable[None] | None]
+
+
+def file_token(key: bytes, file_id: bytes) -> bytes:
+    return hmac.new(key, b"tomchat-file" + file_id, hashlib.sha256).digest()[:TOKEN_LEN]
+
+
+def clean_direct(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    token = str(value.get("token") or "")
+    if len(token) != TOKEN_LEN * 2:
+        return None
+    try:
+        bytes.fromhex(token)
+    except ValueError:
+        return None
+    tcp = _clean_candidates(value.get("tcp"))
+    udp = _clean_candidates(value.get("udp"))
+    if not tcp and not udp:
+        return None
+    return {"token": token, "tcp": tcp, "udp": udp}
+
+
+def _clean_candidates(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    found: list[str] = []
+    for item in value[:12]:
+        if not isinstance(item, str):
+            continue
+        parsed = parse_candidate(item)
+        if parsed is None:
+            continue
+        token = f"{parsed[0]}:{parsed[1]}"
+        if token not in found:
+            found.append(token)
+    return found
+
+
+class DirectFileOffer:
+    """发送方同时听 TCP、并用 UDP 打洞。每个收件人各自拉完整份密文。"""
+
+    def __init__(self, file_id: bytes, key: bytes, chunks: int, read_chunk: ChunkReader) -> None:
+        self.file_id = file_id
+        self.key = key
+        self.chunks = chunks
+        self.read_chunk = read_chunk
+        self.token = file_token(key, file_id)
+        self.completed = 0
+        self.active = 0
+        self._server: asyncio.AbstractServer | None = None
+        self._udp: socket.socket | None = None
+        self._udp_peer: tuple[str, int] | None = None
+        self._udp_targets: list[tuple[str, int]] = []
+        self._stun_tid = b""
+        self._closed = False
+        self._serving_udp = False
+        self._udp_mapped = ""
+        self.tcp_port = 0
+        self.udp_port = 0
+
+    def info(self) -> dict:
+        tcp = [f"{ip}:{self.tcp_port}" for ip in local_ipv4()] if self.tcp_port else []
+        udp = [f"{ip}:{self.udp_port}" for ip in local_ipv4()] if self.udp_port else []
+        if self._udp_mapped and self._udp_mapped not in udp:
+            udp.append(self._udp_mapped)
+        return {"token": self.token.hex(), "tcp": tcp, "udp": udp}
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._on_tcp, "0.0.0.0", 0)
+        sock = self._server.sockets[0]
+        self.tcp_port = int(sock.getsockname()[1])
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("0.0.0.0", 0))
+        udp.setblocking(False)
+        self._udp = udp
+        self.udp_port = int(udp.getsockname()[1])
+        self._begin_stun()
+        if self._stun_tid:
+            deadline = time.monotonic() + 0.35
+            while self._stun_tid and time.monotonic() < deadline and not self._closed:
+                self._drain_udp()
+                await asyncio.sleep(0.02)
+
+    async def wait_for(self, recipients: int, grace: float = CONNECT_WAIT) -> bool:
+        deadline = time.monotonic() + grace
+        while not self._closed:
+            self._drain_udp()
+            if self.completed >= recipients:
+                return True
+            if self.active <= 0 and time.monotonic() >= deadline:
+                return self.completed >= recipients
+            await asyncio.sleep(0.02)
+        return self.completed >= recipients
+
+    async def close(self) -> None:
+        self._closed = True
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        if self._udp is not None:
+            try:
+                self._udp.close()
+            except OSError:
+                pass
+            self._udp = None
+
+    def _begin_stun(self) -> None:
+        if self._udp is None or os.environ.get("TOMCHAT_DISABLE_STUN") == "1":
+            return
+        self._stun_tid = os.urandom(12)
+        packet = stun_request(self._stun_tid)
+        for host, port in STUN_SERVERS:
+            try:
+                self._udp.sendto(packet, (host, port))
+            except OSError:
+                continue
+
+    def _punch_packet(self) -> bytes:
+        mac = hmac.new(self.key, PUNCH_MAGIC + self.file_id, hashlib.sha256).digest()[:16]
+        return PUNCH_MAGIC + self.file_id + mac
+
+    def _drain_udp(self) -> None:
+        sock = self._udp
+        if sock is None or self._serving_udp:
+            return
+        while True:
+            try:
+                data, addr = sock.recvfrom(2048)
+            except BlockingIOError:
+                break
+            except OSError:
+                return
+            if self._stun_tid:
+                mapped = parse_stun_mapped(data, self._stun_tid)
+                if mapped:
+                    self._udp_mapped = mapped
+                    self._stun_tid = b""
+                    continue
+            if data.startswith(PUNCH_MAGIC) and len(data) == 4 + 16 + 16:
+                mac = data[20:]
+                expect = hmac.new(self.key, PUNCH_MAGIC + self.file_id, hashlib.sha256).digest()[:16]
+                if data[4:20] == self.file_id and hmac.compare_digest(mac, expect):
+                    self._udp_peer = (addr[0], int(addr[1]))
+                    try:
+                        sock.sendto(self._punch_packet(), self._udp_peer)
+                    except OSError:
+                        pass
+                continue
+            if data.startswith(HELLO_MAGIC) and len(data) == 4 + 16 + TOKEN_LEN:
+                if data[4:20] == self.file_id and hmac.compare_digest(data[20:], self.token):
+                    self._udp_peer = (addr[0], int(addr[1]))
+                    asyncio.get_running_loop().create_task(self._serve_udp(self._udp_peer))
+        for target in list(self._udp_targets):
+            try:
+                sock.sendto(self._punch_packet(), target)
+            except OSError:
+                continue
+
+    async def _on_tcp(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.active += 1
+        try:
+            hello = await asyncio.wait_for(reader.readexactly(4 + 16 + TOKEN_LEN), timeout=4)
+            if (
+                not hello.startswith(FILE_MAGIC)
+                or hello[4:20] != self.file_id
+                or not hmac.compare_digest(hello[20:], self.token)
+            ):
+                return
+            for index in range(self.chunks):
+                blob = await asyncio.to_thread(self.read_chunk, index)
+                writer.write(struct.pack("!II", index, len(blob)) + blob)
+                await writer.drain()
+            writer.write(struct.pack("!II", 0xFFFFFFFF, 0))
+            await writer.drain()
+            self.completed += 1
+        except Exception:
+            return
+        finally:
+            self.active = max(0, self.active - 1)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _serve_udp(self, peer: tuple[str, int]) -> None:
+        sock = self._udp
+        if sock is None or self._closed:
+            return
+        self.active += 1
+        self._serving_udp = True
+        try:
+            acked: set[int] = set()
+            pending = list(range(self.chunks))
+            last_send = 0.0
+            deadline = time.monotonic() + max(8.0, self.chunks * 0.4)
+            while pending and time.monotonic() < deadline and not self._closed:
+                now = time.monotonic()
+                if now - last_send >= 0.05:
+                    for index in pending[:16]:
+                        blob = await asyncio.to_thread(self.read_chunk, index)
+                        packet = DATA_MAGIC + self.file_id + struct.pack("!I", index) + blob
+                        try:
+                            sock.sendto(packet, peer)
+                        except OSError:
+                            return
+                    last_send = now
+                self._collect_acks(acked)
+                pending = [index for index in pending if index not in acked]
+                await asyncio.sleep(0.01)
+            if not pending:
+                self.completed += 1
+        finally:
+            self._serving_udp = False
+            self.active = max(0, self.active - 1)
+
+    def _collect_acks(self, acked: set[int]) -> None:
+        sock = self._udp
+        if sock is None:
+            return
+        while True:
+            try:
+                data, _addr = sock.recvfrom(2048)
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+            if data.startswith(ACK_MAGIC) and len(data) == 4 + 16 + 4 and data[4:20] == self.file_id:
+                acked.add(struct.unpack("!I", data[20:24])[0])
+
+
+async def receive_direct(
+    direct: dict,
+    file_id: bytes,
+    key: bytes,
+    chunks: int,
+    write_chunk: ChunkWriter,
+) -> None:
+    token = bytes.fromhex(str(direct["token"]))
+    if file_token(key, file_id) != token:
+        raise OSError("直连校验失败")
+    tcp_error: Exception | None = None
+    for candidate in direct.get("tcp") or []:
+        parsed = parse_candidate(candidate)
+        if parsed is None:
+            continue
+        try:
+            await asyncio.wait_for(
+                _receive_tcp(parsed, file_id, token, chunks, write_chunk),
+                timeout=max(8.0, chunks * 0.5),
+            )
+            return
+        except Exception as exc:
+            tcp_error = exc
+            continue
+    try:
+        await _receive_udp(direct.get("udp") or [], file_id, key, token, chunks, write_chunk)
+        return
+    except Exception as exc:
+        if tcp_error is not None:
+            raise tcp_error from exc
+        raise
+
+
+async def _receive_tcp(
+    target: tuple[str, int],
+    file_id: bytes,
+    token: bytes,
+    chunks: int,
+    write_chunk: ChunkWriter,
+) -> None:
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(target[0], target[1]), timeout=0.45)
+    try:
+        writer.write(FILE_MAGIC + file_id + token)
+        await writer.drain()
+        seen = 0
+        while seen < chunks:
+            header = await reader.readexactly(8)
+            index, length = struct.unpack("!II", header)
+            if index == 0xFFFFFFFF:
+                break
+            if index >= chunks or length <= 0 or length > CHUNK_LIMIT:
+                raise OSError("直连分片无效")
+            blob = await reader.readexactly(length)
+            result = write_chunk(index, blob)
+            if asyncio.iscoroutine(result):
+                await result
+            seen += 1
+        if seen != chunks:
+            raise OSError("直连文件不完整")
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def _receive_udp(
+    candidates: list[str],
+    file_id: bytes,
+    key: bytes,
+    token: bytes,
+    chunks: int,
+    write_chunk: ChunkWriter,
+) -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", 0))
+    sock.setblocking(False)
+    targets = []
+    for item in candidates:
+        parsed = parse_candidate(item)
+        if parsed is not None:
+            targets.append(parsed)
+    if not targets:
+        sock.close()
+        raise OSError("没有直连地址")
+    punch = PUNCH_MAGIC + file_id + hmac.new(key, PUNCH_MAGIC + file_id, hashlib.sha256).digest()[:16]
+    hello = HELLO_MAGIC + file_id + token
+    peer: tuple[str, int] | None = None
+    deadline = time.monotonic() + UDP_WAIT
+    try:
+        while peer is None and time.monotonic() < deadline:
+            for target in targets:
+                try:
+                    sock.sendto(punch, target)
+                    sock.sendto(hello, target)
+                except OSError:
+                    continue
+            try:
+                data, addr = sock.recvfrom(2048)
+            except BlockingIOError:
+                await asyncio.sleep(0.02)
+                continue
+            if data.startswith(PUNCH_MAGIC) and data[4:20] == file_id:
+                peer = (addr[0], int(addr[1]))
+                sock.sendto(hello, peer)
+        if peer is None:
+            raise OSError("直连没有打通")
+        got: dict[int, bytes] = {}
+        end = time.monotonic() + max(8.0, chunks * 0.4)
+        while len(got) < chunks and time.monotonic() < end:
+            try:
+                sock.sendto(hello, peer)
+            except OSError:
+                pass
+            try:
+                data, addr = sock.recvfrom(CHUNK_LIMIT + 32)
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+                continue
+            if not data.startswith(DATA_MAGIC) or data[4:20] != file_id or len(data) < 24:
+                continue
+            index = struct.unpack("!I", data[20:24])[0]
+            if index >= chunks or index in got:
+                sock.sendto(ACK_MAGIC + file_id + struct.pack("!I", index), peer)
+                continue
+            blob = data[24:]
+            result = write_chunk(index, blob)
+            if asyncio.iscoroutine(result):
+                await result
+            got[index] = blob
+            sock.sendto(ACK_MAGIC + file_id + struct.pack("!I", index), peer)
+        if len(got) != chunks:
+            raise OSError("直连文件不完整")
+    finally:
+        sock.close()

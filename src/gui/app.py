@@ -93,6 +93,9 @@ def run(argv: list[str] | None = None) -> int:
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(font)
     app.setStyleSheet(stylesheet("wechat"))
+    from src.gui.mic import request_microphone
+
+    request_microphone()
     controller = AppController(app, _geometry(args.geometry) if args.geometry else None)
     app._chat_controller = controller  # type: ignore[attr-defined]
     if args.user and args.password:

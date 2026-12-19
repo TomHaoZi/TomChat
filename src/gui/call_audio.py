@@ -23,23 +23,14 @@ class CallCapture(QObject):
         self.stop()
         self._on_frame = on_frame
         try:
-            from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
+            from src.gui.mic import open_microphone
         except Exception:
             return "这台电脑还不能录音"
-        if not QMediaDevices.audioInputs():
-            return "没有找到麦克风"
-        device = QMediaDevices.defaultAudioInput()
-        fmt = QAudioFormat()
-        fmt.setSampleRate(SAMPLE_RATE)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        if not device.isFormatSupported(fmt):
-            return "麦克风不支持通话所需的格式"
-        source = QAudioSource(device, fmt)
-        io = source.start()
-        if io is None or source.error() != QAudio.Error.NoError:
-            source.stop()
-            return "麦克风打不开"
+        opened = open_microphone()
+        if isinstance(opened, str):
+            return opened
+        source, io, fmt = opened
+        self._fmt = fmt
         self._source = source
         self._io = io
         self._buf = bytearray()
@@ -52,6 +43,11 @@ class CallCapture(QObject):
             return
         chunk = io.readAll()
         raw = bytes(chunk.data()) if hasattr(chunk, "data") else bytes(chunk)
+        fmt = getattr(self, "_fmt", None)
+        if fmt is not None:
+            from src.gui.mic import to_voice_pcm
+
+            raw = to_voice_pcm(raw, fmt)
         if not raw:
             return
         self._buf.extend(raw)
@@ -109,7 +105,9 @@ class CallPlayback(QObject):
             return "没有找到扬声器"
         sink = QAudioSink(device, fmt, self)
         io = sink.start()
-        if io is None or sink.error() != QAudio.Error.NoError:
+        from src.gui.mic import audio_ok
+
+        if io is None or not audio_ok(sink.error()):
             sink.stop()
             return "没有找到扬声器"
         self._sink = sink

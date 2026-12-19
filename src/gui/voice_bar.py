@@ -23,32 +23,24 @@ class VoiceCapture(QObject):
         self._pcm = bytearray()
         self._source = None
         self._io = None
+        self._fmt = None
         self.levels: list[int] = []
         self.hit_limit = False
 
     def start(self) -> str | None:
         self.stop()
         try:
-            from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
+            from src.gui.mic import open_microphone
         except Exception:
             return "这台电脑还不能录音"
-        if not QMediaDevices.audioInputs():
-            return "没有找到麦克风"
-        device = QMediaDevices.defaultAudioInput()
-        fmt = QAudioFormat()
-        fmt.setSampleRate(SAMPLE_RATE)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        if not device.isFormatSupported(fmt):
-            return "麦克风不支持录音所需的格式"
+        opened = open_microphone()
+        if isinstance(opened, str):
+            return opened
+        source, io, fmt = opened
         self._pcm = bytearray()
         self.levels = []
         self.hit_limit = False
-        source = QAudioSource(device, fmt)
-        io = source.start()
-        if io is None or source.error() != QAudio.Error.NoError:
-            source.stop()
-            return "麦克风打不开"
+        self._fmt = fmt
         self._source = source
         self._io = io
         io.readyRead.connect(self.pull)
@@ -60,6 +52,11 @@ class VoiceCapture(QObject):
             return
         chunk = io.readAll()
         raw = bytes(chunk.data()) if hasattr(chunk, "data") else bytes(chunk)
+        fmt = getattr(self, "_fmt", None)
+        if fmt is not None:
+            from src.gui.mic import to_voice_pcm
+
+            raw = to_voice_pcm(raw, fmt)
         if not raw:
             return
         room = _MAX_PCM_BYTES - len(self._pcm)
