@@ -58,7 +58,7 @@ from src.gui.logic import (
     list_clock,
     security_hint,
 )
-from src.gui.theme import PALETTES, THEME_LABELS, THEME_ORDER, Palette, lerp_palette, next_theme, stylesheet
+from src.gui.theme import PALETTES, Palette, lerp_palette, stylesheet
 from src.gui.call_audio import CallCapture, CallPlayback
 from src.gui.call_overlay import CallOverlay
 from src.gui.voice_bar import VoiceCapture, VoiceHoldBar
@@ -312,9 +312,7 @@ class MainWindow(QMainWindow):
         self.snapshot_data = initial
         self.unread: dict[str, int] = dict(initial.get("unread", {}))
         self.bubbles: dict[str, MessageBubble] = {}
-        self.theme = str(initial.get("theme", "wechat"))
-        if self.theme not in PALETTES:
-            self.theme = "wechat"
+        self.theme = "wechat"
         self._palette = PALETTES[self.theme]
         self._reduce_motion = bool(initial.get("reduce_motion", False))
         self._connected = bool(initial.get("connected", False))
@@ -352,7 +350,7 @@ class MainWindow(QMainWindow):
         self._fp: BlurDialog | None = None
         self._fp_value = ""
         self._staged: dict[str, Any] | None = None
-        self.setWindowTitle(f"{PROJECT_NAME} — {self.username}")
+        self.setWindowTitle(PROJECT_NAME)
         self.resize(1180, 760)
         self.setMinimumSize(420, 560)
         self._build()
@@ -646,13 +644,13 @@ class MainWindow(QMainWindow):
         self.composer_bar = QWidget()
         self.composer_bar.setObjectName("composer")
         self.composer_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        composer_layout = QHBoxLayout(self.composer_bar)
-        composer_layout.setContentsMargins(12, 8, 12, 12)
-        composer_layout.setSpacing(8)
-        self.emoji_button = IconButton("emoji", 36, 20)
+        composer_layout = QVBoxLayout(self.composer_bar)
+        composer_layout.setContentsMargins(12, 6, 12, 10)
+        composer_layout.setSpacing(4)
+        self.emoji_button = IconButton("emoji", 32, 20)
         self.emoji_button.setToolTip("表情")
-        self.attach_button = IconButton("paperclip", 36, 20)
-        self.attach_button.setToolTip("附件")
+        self.attach_button = IconButton("paperclip", 32, 20)
+        self.attach_button.setToolTip("文件")
         self.input_shell = InputShell()
         self.composer = self.input_shell.edit
         self.reply_bar = self.input_shell.reply
@@ -666,11 +664,20 @@ class MainWindow(QMainWindow):
         self.send_button.released.connect(self._composer_released)
         self.voice_hold = VoiceHoldBar()
         self.voice_hold.hide()
-        composer_layout.addWidget(self.emoji_button, alignment=Qt.AlignmentFlag.AlignBottom)
-        composer_layout.addWidget(self.attach_button, alignment=Qt.AlignmentFlag.AlignBottom)
-        composer_layout.addWidget(self.input_shell, 1)
-        composer_layout.addWidget(self.voice_hold, 1)
-        composer_layout.addWidget(self.send_button, alignment=Qt.AlignmentFlag.AlignBottom)
+        tools = QHBoxLayout()
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(2)
+        tools.addWidget(self.emoji_button)
+        tools.addWidget(self.attach_button)
+        tools.addStretch(1)
+        composer_layout.addLayout(tools)
+        entry = QHBoxLayout()
+        entry.setContentsMargins(0, 0, 0, 0)
+        entry.setSpacing(8)
+        entry.addWidget(self.input_shell, 1)
+        entry.addWidget(self.voice_hold, 1)
+        entry.addWidget(self.send_button, alignment=Qt.AlignmentFlag.AlignBottom)
+        composer_layout.addLayout(entry)
         self.file_preview = FilePreviewBar()
         self.file_preview.cleared.connect(self._clear_staged)
         chat_layout.addWidget(self.file_preview)
@@ -741,11 +748,6 @@ class MainWindow(QMainWindow):
         find_action.setShortcut(QKeySequence.StandardKey.Find)
         find_action.triggered.connect(self._focus_search)
         self.addAction(find_action)
-        for index, name in enumerate(THEME_ORDER, start=1):
-            action = QAction(self)
-            action.setShortcut(QKeySequence(f"Ctrl+{index}"))
-            action.triggered.connect(lambda _checked=False, theme=name: self.apply_theme(theme))
-            self.addAction(action)
         self._typing_anim = QVariantAnimation(self)
         self._typing_anim.setStartValue(0.0)
         self._typing_anim.setEndValue(1.0)
@@ -801,24 +803,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 4, 0, 12)
         layout.setSpacing(2)
-        hint = QLabel("主题")
-        hint.setObjectName("section")
-        hint.setContentsMargins(16, 4, 16, 0)
-        layout.addWidget(hint)
-        theme_row = QHBoxLayout()
-        theme_row.setContentsMargins(12, 0, 12, 4)
-        theme_row.setSpacing(2)
         self.theme_buttons: dict[str, QPushButton] = {}
-        for name in THEME_ORDER:
-            button = QPushButton(THEME_LABELS[name])
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            button.setFixedHeight(32)
-            button.clicked.connect(lambda _checked=False, theme=name: self.apply_theme(theme))
-            self.theme_buttons[name] = button
-            theme_row.addWidget(button)
-        theme_row.addStretch(1)
-        layout.addLayout(theme_row)
         row = QHBoxLayout()
         row.setContentsMargins(16, 6, 16, 6)
         label = QLabel("减少动态效果")
@@ -1376,15 +1361,10 @@ class MainWindow(QMainWindow):
         if conv.startswith("dm:"):
             peer = self._dm_peer(conv)
             online = peer in set(self.snapshot_data.get("online", []))
-            generation = self.snapshot_data.get("sessions", {}).get(peer, 0)
-            short_fp = self.snapshot_data.get("fingerprints", {}).get(peer, "")
-            fp_text = f" · 指纹 {short_fp}" if short_fp else ""
             level = (self.snapshot_data.get("conversation_privacy") or {}).get(conv, "low")
             privacy = " · 私密" if level == "high" else ""
             self.chat_title.setText(self.conv_title(conv))
-            self.chat_subtitle.setText(
-                f"{'在线' if online else '离线'} · 双棘轮代数 {generation}{privacy}{fp_text}"
-            )
+            self.chat_subtitle.setText(f"{'在线' if online else '离线'}{privacy}")
             self.header_avatar.set_person(peer, online=online)
         elif conv.startswith("invite:"):
             name = conv[7:]
@@ -2771,7 +2751,6 @@ class MainWindow(QMainWindow):
         fingerprint.setEnabled(bool(self.current_conv and self.current_conv.startswith("dm:")))
         pin = menu.addAction("置顶会话")
         mute = menu.addAction("静音")
-        theme = menu.addAction(f"切换主题 · {THEME_LABELS.get(next_theme(self.theme), '')}")
         chosen = menu.exec(self.more_button.mapToGlobal(QPoint(0, self.more_button.height())))
         if chosen is search:
             self._focus_search()
@@ -2781,8 +2760,6 @@ class MainWindow(QMainWindow):
             self._conv_menu(self.current_conv, "pin")
         elif chosen is mute and self.current_conv:
             self._conv_menu(self.current_conv, "mute")
-        elif chosen is theme:
-            self.apply_theme(next_theme(self.theme))
 
     def _conv_menu(self, key: str, action: str) -> None:
         target = self._pins if action == "pin" else self._mutes

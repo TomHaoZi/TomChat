@@ -26,6 +26,7 @@ class ConnectionConfig:
     host: str = default_host()
     port: int = default_port()
     db_path: str = ""
+    intent: str = "auto"
 
     @property
     def uri(self) -> str:
@@ -103,7 +104,7 @@ class EngineWorker(QThread):
             try:
                 if index:
                     self.connectionChanged.emit(False, "正在改连当前服务器…")
-                await engine.connect(uri)
+                await engine.connect(uri, intent=config.intent)
                 remember_connected_uri(uri)
                 return
             except Exception as exc:
@@ -113,11 +114,35 @@ class EngineWorker(QThread):
         if last_error is not None:
             raise last_error
 
+    def _discard_db(self, db_path: str) -> None:
+        from pathlib import Path
+
+        for suffix in ("", "-wal", "-shm"):
+            Path(db_path + suffix).unlink(missing_ok=True)
+
     async def _open_engine(self) -> None:
         config = self.config
         db_path = config.db_path or user_db_path(config.username)
-        self.connectionChanged.emit(False, "正在解锁本地保险库…")
-        engine = ChatEngine.open(config.username, config.password, db_path)
+        from pathlib import Path
+
+        from src.store import ClientStore
+
+        existed = False
+        if Path(db_path).is_file():
+            probe = ClientStore(db_path)
+            existed = probe.exists()
+            probe.conn.close()
+        if config.intent == "login" and not existed:
+            raise RuntimeError("还没有这个账号，请先注册")
+        if config.intent == "register" and existed:
+            raise RuntimeError("这台电脑已经有这个账号，请直接登录")
+        self.connectionChanged.emit(False, "正在注册…" if config.intent == "register" else "正在解锁本地保险库…")
+        try:
+            engine = ChatEngine.open(config.username, config.password, db_path)
+        except Exception:
+            if config.intent == "register" and not existed:
+                self._discard_db(db_path)
+            raise
         engine.on_file_progress = self._emit_file_progress
         engine.on_call = self._emit_call_state
         engine.on_call_audio = self._emit_call_audio
@@ -129,6 +154,8 @@ class EngineWorker(QThread):
         except Exception:
             await engine.close()
             self.engine = None
+            if config.intent == "register" and not existed:
+                self._discard_db(db_path)
             raise
         outbox_after = set(engine.store.list_outbox_peers())
         for local_id, conv, _body, state, _ts in engine.store.pending_message_statuses():

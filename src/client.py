@@ -341,7 +341,7 @@ class ChatEngine:
             return 1
         return CHUNK_WINDOW
 
-    async def connect(self, uri: str) -> None:
+    async def connect(self, uri: str, intent: str = "auto") -> None:
         # 密文压不下去。默认的 permessage-deflate 会把大视频拖慢一个数量级。
         self._uri = uri
         self.ws = await websockets.connect(uri, **connect_kwargs())
@@ -350,7 +350,27 @@ class ChatEngine:
         self._tasks.append(asyncio.create_task(self._reader()))
         self._tasks.append(asyncio.create_task(self._processor()))
         registered = self.store.load_peer("__registered__")
-        if registered:
+        if intent == "login":
+            if not registered:
+                try:
+                    await self._login()
+                except ProtocolError as exc:
+                    if "不存在" in str(exc):
+                        raise ProtocolError("账号不存在，请先注册") from exc
+                    raise
+            else:
+                await self._login()
+        elif intent == "register":
+            if registered:
+                await self._login()
+            else:
+                try:
+                    await self._register()
+                except ProtocolError as exc:
+                    if "已存在" in str(exc):
+                        raise ProtocolError("用户名已存在，请直接登录") from exc
+                    raise
+        elif registered:
             await self._login()
         else:
             try:
@@ -360,6 +380,7 @@ class ChatEngine:
                     await self._login()
                 else:
                     raise
+        if not registered:
             self.store.save_peer(
                 "__registered__",
                 self.identity.ik_sign_pub,
@@ -371,6 +392,10 @@ class ChatEngine:
             await self._retry_incoming_files()
         except Exception:
             self.last_error = "文件下载将在下次连接重试"
+        try:
+            await self._retry_waiting_files()
+        except Exception:
+            self.last_error = "未送出的文件将在对方上线后重试"
         try:
             await self._retry_pending_prekeys()
             await self._ensure_local_prekey_pools()
@@ -580,6 +605,7 @@ class ChatEngine:
         elif typ == "presence":
             self.online_users = set(msg.get("online") or [])
             await self.inbox.put(Incoming("", "", None, "presence"))
+            await self._retry_waiting_files()
         elif typ == "social_update":
             self._apply_social(msg)
             await self.inbox.put(Incoming("系统", "", None, "social"))
@@ -1310,8 +1336,20 @@ class ChatEngine:
             self.store.save_file_cache(blob, dict(record["meta"]))
         if not record.get("uploaded"):
             self.store.save_file_job(local_id, record)
-            await self._upload_file(record)
+            try:
+                await self._upload_file(record)
+            except ProtocolError as exc:
+                if "对方不在线" not in str(exc):
+                    raise
+                record["waiting"] = True
+                self.store.save_file_job(local_id, record)
+                if not record.get("logged_wait"):
+                    self.store.add_history(conv_key, "系统", "对方不在线，文件会在对方上线后发送")
+                    record["logged_wait"] = True
+                    self.store.save_file_job(local_id, record)
+                return "对方不在线，文件会在对方上线后发送"
             record["uploaded"] = True
+            record["waiting"] = False
             record["history"] = self._file_history_body(record)
         elif not record.get("history"):
             record["history"] = self._file_history_body(record)
@@ -1793,6 +1831,21 @@ class ChatEngine:
         if conv:
             self.store.add_history(conv, "系统", phrase)
         self.inbox.put_nowait(Incoming(sender, "", group, "error", phrase))
+
+    async def _retry_waiting_files(self) -> None:
+        if getattr(self, "_file_retry", False):
+            return
+        self._file_retry = True
+        try:
+            for record in self.store.list_file_jobs():
+                if not record.get("waiting"):
+                    continue
+                try:
+                    await self.send_file(local_id=str(record.get("local_id") or ""))
+                except Exception:
+                    self.last_error = "未送出的文件将在对方上线后重试"
+        finally:
+            self._file_retry = False
 
     async def _retry_incoming_files(self) -> None:
         for _blob_id, record in self.store.list_incoming_files():

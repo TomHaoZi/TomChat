@@ -172,10 +172,10 @@ async def _deliver(tmp_path: Path) -> None:
             assert meta is not None
             assert meta["key"] not in body
         blob_root = tmp_path / "server.blobs"
-        assert blob_root.is_dir()
-        for path in blob_root.rglob("*"):
-            if path.is_file():
-                assert MARKER not in path.read_bytes()
+        if blob_root.exists():
+            for path in blob_root.rglob("*"):
+                if path.is_file():
+                    raise AssertionError("服务器不应保存语音文件")
         assert MARKER not in (tmp_path / "server.db").read_bytes()
         await alice.close()
         await bob.close()

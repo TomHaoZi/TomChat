@@ -556,18 +556,35 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
         background: {p.hairline};
         width: 1px;
     }}
-    QComboBox {{
-        background: {p.bg_input};
-        border: none;
-        border-radius: 10px;
-        padding: 6px 10px;
-        min-height: 28px;
-    }}
-    QComboBox QAbstractItemView {{
-        background: {p.bg_menu};
+    QPushButton#choice {{
+        background: {p.bg_card};
         color: {p.text};
-        selection-background-color: {p.accent_soft};
-        border: 1px solid {p.border};
+        border: none;
+        border-bottom: 1px solid {p.hairline};
+        border-radius: 0;
+        padding: 8px 12px;
+        text-align: left;
+        font-weight: 400;
+    }}
+    QPushButton#choice:hover {{
+        background: {p.bg_hover};
+    }}
+    QPushButton#choice:checked {{
+        color: {p.accent};
+        background: {p.accent_soft};
+        font-weight: 600;
+    }}
+    QPushButton#linkButton {{
+        background: transparent;
+        color: {p.accent};
+        border: none;
+        padding: 0;
+        font-size: 13px;
+        font-weight: 400;
+    }}
+    QPushButton#linkButton:hover {{
+        background: transparent;
+        color: {p.accent_hover};
     }}
     QStackedWidget, QScrollArea {{
         background: transparent;

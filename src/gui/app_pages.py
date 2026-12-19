@@ -9,7 +9,6 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -57,6 +56,48 @@ def _section(text: str) -> QLabel:
     label.setObjectName("section")
     label.setContentsMargins(12, 10, 12, 2)
     return label
+
+
+class ChoiceList(QWidget):
+    """用整行选项代替下拉框。"""
+
+    changed = Signal(str)
+
+    def __init__(self, options: list[tuple[str, str]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._options = list(options)
+        self._value = options[0][1] if options else ""
+        self._buttons: list[QPushButton] = []
+        for label, value in options:
+            button = QPushButton(label)
+            button.setObjectName("choice")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setFixedHeight(40)
+            button.clicked.connect(lambda _checked=False, chosen=value: self.set_value(chosen))
+            layout.addWidget(button)
+            self._buttons.append(button)
+        self._paint()
+
+    def currentData(self) -> str:
+        return self._value
+
+    def set_value(self, value: str) -> None:
+        known = {item[1] for item in self._options}
+        self._value = value if value in known else (self._options[0][1] if self._options else "")
+        self._paint()
+        self.changed.emit(self._value)
+
+    def hasFocus(self) -> bool:
+        return super().hasFocus() or any(button.hasFocus() for button in self._buttons)
+
+    def _paint(self) -> None:
+        for button, (_label, value) in zip(self._buttons, self._options):
+            button.setChecked(value == self._value)
 
 
 def _button(text: str, kind: str = "") -> QPushButton:
@@ -468,9 +509,7 @@ class MomentComposer(QWidget):
         self.body.setPlaceholderText("这一刻的想法…")
         self.body.setFixedHeight(96)
         layout.addWidget(self.body)
-        self.visibility = QComboBox()
-        self.visibility.addItem("好友可见", "friends")
-        self.visibility.addItem("仅自己可见", "private")
+        self.visibility = ChoiceList([("好友可见", "friends"), ("仅自己可见", "private")])
         layout.addWidget(self.visibility)
         self.image_label = QLabel("")
         self.image_label.setObjectName("caption")
@@ -795,10 +834,16 @@ class ProfileSettings(QWidget):
         self.approval.setChecked(True)
         self.show_online.setChecked(True)
         self.searchable.setChecked(True)
-        self.moments = QComboBox()
-        self.moments.addItem("好友可见全部", "friends")
-        self.moments.addItem("只看最近三天", "three_days")
-        self.moments.addItem("不让好友看", "none")
+        moments_label = QLabel("谁可以看我的朋友圈")
+        moments_label.setObjectName("secondary")
+        layout.addWidget(moments_label)
+        self.moments = ChoiceList(
+            [
+                ("好友可见全部", "friends"),
+                ("只看最近三天", "three_days"),
+                ("不让好友看", "none"),
+            ]
+        )
         layout.addWidget(self.moments)
         save_privacy = _button("保存隐私")
         save_privacy.clicked.connect(self._save_privacy)
@@ -875,8 +920,7 @@ class ProfileSettings(QWidget):
         self.show_online.setChecked(bool(privacy.get("show_online", True)))
         self.searchable.setChecked(bool(privacy.get("searchable", True)))
         visibility = str(privacy.get("moments_visibility") or "friends")
-        index = max(0, self.moments.findData(visibility))
-        self.moments.setCurrentIndex(index)
+        self.moments.set_value(visibility)
 
     def apply_palette(self, accent: str, text: str) -> None:
         self._accent = accent

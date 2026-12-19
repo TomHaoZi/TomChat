@@ -12,6 +12,7 @@ import websockets
 from src.attachments import (
     FILE_PLAIN_CHUNK,
     MAX_FILE_BYTES,
+    AttachmentError,
     attachment_root,
     parse_history_body,
 )
@@ -63,7 +64,7 @@ async def _all(tmp_path: Path) -> None:
             server.handler, "127.0.0.1", 0, max_size=MAX_BLOB_FRAME, compression=None
         ) as srv:
             uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
-            await _offline_tamper_and_delivery(tmp_path, store, uri)
+            await _offline_tamper_and_delivery(tmp_path, store, uri, server)
     finally:
         logging.getLogger("e2ee-server").removeHandler(log_buffer[0])
 
@@ -266,57 +267,67 @@ async def _video_cache(alice, bob, tmp_path: Path):
     return reopened
 
 
-async def _offline_tamper_and_delivery(tmp_path: Path, store: ServerStore, uri: str) -> None:
+async def _offline_tamper_and_delivery(
+    tmp_path: Path, store: ServerStore, uri: str, server: ChatServer
+) -> None:
     alice = ChatEngine.open("alice", "password123", str(tmp_path / "alice.db"))
     dave = ChatEngine.open("dave", "password123", str(tmp_path / "dave.db"))
     await alice.connect(uri)
     await dave.connect(uri)
     good = b"offline-ok-plain"
     swapped = b"A" * FILE_PLAIN_CHUNK + b"B" * FILE_PLAIN_CHUNK
-    await alice.send_file(data=swapped, filename="swap.bin", peer="bob", local_id="swap-job")
-    await alice.send_file(data=MARKER, filename="flip.bin", peer="bob", local_id="flip-job")
-    await alice.send_file(data=good, filename="later.bin", peer="bob", local_id="later-job")
-    swap_id = alice.store.load_file_job("swap-job")["meta"]["id"]
-    first = store.blob_chunk(swap_id, 0)
-    second = store.blob_chunk(swap_id, 1)
-    assert first is not None and second is not None and first != second
-    store.blob_put_chunk(swap_id, 0, second)
-    store.blob_put_chunk(swap_id, 1, first)
-    flip_id = alice.store.load_file_job("flip-job")["meta"]["id"]
-    chunk = bytearray(store.blob_chunk(flip_id, 0) or b"")
-    chunk[0] ^= 0x5A
-    store.blob_put_chunk(flip_id, 0, bytes(chunk))
-    raw_db = Path(store.path).read_bytes()
-    assert MARKER not in raw_db
-    assert good not in raw_db
-    with pytest.raises(ProtocolError, match="无权下载"):
-        await dave.request({"type": "blob_fetch", "id": flip_id, "idx": 0}, "blob_fetch_ok")
-    await alice.close()
-    await dave.close()
+    held: list[dict] = []
+
+    async def hold(record: dict) -> None:
+        held.append(record)
 
     bob = ChatEngine.open("bob", "password123", str(tmp_path / "bob.db"))
     await bob.connect(uri)
+    bob._accept_incoming = hold  # type: ignore[method-assign]
+    await alice.send_file(data=swapped, filename="swap.bin", peer="bob", local_id="swap-job")
+    await alice.send_file(data=MARKER, filename="flip.bin", peer="bob", local_id="flip-job")
+    await alice.send_file(data=good, filename="later.bin", peer="bob", local_id="later-job")
+    import asyncio
+
+    for _ in range(50):
+        if len(held) >= 3:
+            break
+        await asyncio.sleep(0.05)
+    assert len(held) == 3
+    swap_id = alice.store.load_file_job("swap-job")["meta"]["id"]
+    first = server.relay_chunk(swap_id, 0)
+    second = server.relay_chunk(swap_id, 1)
+    assert first is not None and second is not None and first != second
+    server.relay_put_chunk(swap_id, 0, second)
+    server.relay_put_chunk(swap_id, 1, first)
+    flip_id = alice.store.load_file_job("flip-job")["meta"]["id"]
+    chunk = bytearray(server.relay_chunk(flip_id, 0) or b"")
+    chunk[0] ^= 0x5A
+    server.relay_put_chunk(flip_id, 0, bytes(chunk))
+    raw_db = Path(store.path).read_bytes()
+    assert MARKER not in raw_db
+    assert good not in raw_db
+    blob_root = Path(store.path).parent / "server.blobs"
+    assert not blob_root.exists() or not any(blob_root.rglob("*"))
+    with pytest.raises(ProtocolError, match="无权下载"):
+        await dave.request({"type": "blob_fetch", "id": flip_id, "idx": 0}, "blob_fetch_ok")
+    await dave.close()
     errors = 0
-    received = None
-    while received is None:
-        item = await wait_pred(
-            bob,
-            lambda incoming: incoming.error == "GCM 失败"
-            or (
-                incoming.kind == "file"
-                and bool(incoming.attachment)
-                and incoming.attachment.get("name") == "later.bin"
-            ),
-        )
-        if item.error:
+    for record in held:
+        try:
+            await ChatEngine._accept_incoming(bob, record)
+        except AttachmentError:
             errors += 1
-        else:
-            received = item
     assert errors == 2
+    received = await wait_pred(
+        bob,
+        lambda incoming: incoming.kind == "file"
+        and bool(incoming.attachment)
+        and incoming.attachment.get("name") == "later.bin",
+    )
     assert Path(received.attachment["path"]).read_bytes() == good
     rows = bob.store.get_history("dm:alice")
     parsed = [parse_history_body(body) for _sender, body, _ts in rows]
-    assert any(body == "GCM 失败" for _sender, body, _ts in rows)
     names = [item["name"] for item in parsed if item]
     assert "later.bin" in names
     assert "swap.bin" not in names and "flip.bin" not in names
@@ -324,4 +335,5 @@ async def _offline_tamper_and_delivery(tmp_path: Path, store: ServerStore, uri: 
     assert not list(root.rglob("*.part"))
     assert not list(root.rglob("swap.bin"))
     assert not list(root.rglob("flip.bin"))
+    await alice.close()
     await bob.close()

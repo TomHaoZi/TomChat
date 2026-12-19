@@ -86,18 +86,25 @@ def test_login_and_modern_chat_window() -> None:
     login.show()
     qt.processEvents()
     assert PROJECT_NAME in login.windowTitle()
-    assert login.username.text() == "alice"
+    assert login.username.text() == ""
+    assert login.password.text() == ""
     assert login.host.text() == "192.168.0.8"
+    assert login.host.isHidden()
+    from PySide6.QtWidgets import QComboBox, QSpinBox
+
+    assert login.findChildren(QSpinBox) == []
+    assert login.findChildren(QComboBox) == []
     titles = [label.text() for label in login.findChildren(QLabel) if label.objectName() == "title"]
     assert titles == ["TomChat"]
-    subtitles = [label for label in login.findChildren(QLabel) if "加密聊天室" in label.text()]
-    assert len(subtitles) == 1
-    subtitle = subtitles[0]
-    last_line = subtitle.text().splitlines()[-1]
-    assert last_line == "的端到端加密聊天室"
-    assert subtitle.width() > 0 and subtitle.height() > 0
-    assert subtitle.fontMetrics().horizontalAdvance(last_line) <= subtitle.contentsRect().width()
-    assert subtitle.heightForWidth(subtitle.width()) <= subtitle.height()
+    subtitles = [label.text() for label in login.findChildren(QLabel) if label.objectName() == "secondary"]
+    assert "用自己的账号登录" in subtitles
+    login.show_register()
+    qt.processEvents()
+    assert login.confirm.isVisible()
+    assert login.connect_button.text() == "注册"
+    login._toggle_mode()
+    qt.processEvents()
+    assert login.connect_button.text() == "登录"
 
     worker = FakeWorker()
     window = MainWindow(worker, snapshot())
@@ -111,8 +118,9 @@ def test_login_and_modern_chat_window() -> None:
         [{"sender": "bob", "body": "你好爱丽丝", "ts": time.time()}],
     )
     qt.processEvents()
-    assert "双棘轮代数 2" in window.chat_subtitle.text()
-    assert "AAAA BBBB" in window.chat_subtitle.text()
+    assert window.chat_subtitle.text() == "在线"
+    assert "双棘轮" not in window.chat_subtitle.text()
+    assert "指纹" not in window.chat_subtitle.text()
     assert "failed-1" in window.bubbles
 
     window.composer.setPlainText("快速乐观发送")
@@ -881,7 +889,7 @@ def test_voice_call_overlay_answers_and_hangs_up() -> None:
     window.show()
     window.open_conversation("dm:bob")
     qt.processEvents()
-    assert "双棘轮代数 2" in window.chat_subtitle.text()
+    assert window.chat_subtitle.text() == "在线"
     assert window.call_button.isVisible()
     assert window.call_button.toolTip() == "语音通话"
 
