@@ -28,10 +28,16 @@ for discovery_file in DISCOVERY_FILES:
 datas.append((str(ROOT / "src" / "gui" / "quick" / "qml"), "src/gui/quick/qml"))
 
 # 自检会逐个导入这份清单，漏打包的模块在发布前就会暴露出来。
+# 只在终端版里用、依赖 macOS/Linux 专有模块（termios）的，不进 Windows 包。
+UNIX_ONLY = {"src.ui"}
 SRC_MODULES = sorted(
-    ".".join(path.relative_to(ROOT).with_suffix("").parts).removesuffix(".__init__")
-    for path in (ROOT / "src").rglob("*.py")
-    if "__pycache__" not in path.parts
+    name
+    for name in (
+        ".".join(path.relative_to(ROOT).with_suffix("").parts).removesuffix(".__init__")
+        for path in (ROOT / "src").rglob("*.py")
+        if "__pycache__" not in path.parts
+    )
+    if not (sys.platform == "win32" and name in UNIX_ONLY)
 )
 MODULE_LIST = ROOT / "build" / "bundled-modules.txt"
 MODULE_LIST.parent.mkdir(parents=True, exist_ok=True)
