@@ -1,6 +1,6 @@
 {
   "version": "1.5.1",
-  "notes": "打开 TomChat 后如果有新版本，点「立即更新」即可，不用重新下载安装。",
+  "notes": "Mac：若点更新后仍是旧版，请下载新版，退出 TomChat 后将解压出的应用拖到「应用程序」替换一次，再从那里打开。Windows 可直接点「立即更新」。",
   "windows": {
     "name": "TomChat-Setup.exe",
     "sha256": "3ddb6f266c26a0bae81c4b43ba1784698669e8af86c856daf8f4adf8d0ed193a"
