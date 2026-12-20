@@ -1,0 +1,36 @@
+---
+description: 每个安装包和每次更新都必须在任何一台干净电脑上直接能用，不缺依赖
+alwaysApply: true
+---
+
+# 发布底线：下载下来就能用
+
+TomChat 的每个安装包、每次软件内更新，都必须在**任何一台**没装过 Python、运行库或其他软件的 Windows / macOS 电脑上直接打开使用。缺包、缺 DLL、白屏、没声音这类问题不允许发出去。
+
+## 发布前必须满足
+
+- 新增 `src/` 模块不用手动登记：`packaging/tomchat.spec` 会把 `src/` 下所有 `.py` 打进去，并写出 `bundled-modules.txt`。
+- 新增**第三方依赖**时：
+  - 写进 `requirements.txt` 并钉住版本。
+  - 带原生库的依赖（例如 `av`、`cryptography`）要在 spec 里加 `collect_dynamic_libs`。
+  - 有数据文件或 Qt 插件的，要一并加进 `datas`。
+- 新增 QML 文件放在 `src/gui/quick/qml` 下，并登记进 `qmldir`。
+- 用到新的 Qt 模块或插件（多媒体、图片格式、平台插件）时，在 `packaging/launch.py` 的 `_self_check` 里加一项检查。
+- 自检必须在**用户拿到的形态**上跑：
+  - macOS：解开 `TomChat-macOS.zip` 后的 `TomChat.app`。
+  - Windows：用 `TomChat-Setup.exe` 真装一遍之后的 `TomChat.exe`。
+  - 任何一项自检失败，CI 就失败，不发布。
+- Windows 的运行库（`vcruntime140*.dll`、`msvcp140*.dll`、`python3.dll`）必须放在 `_internal` 里；安装包另带 `vc_redist.x64.exe` 兜底。
+- Windows 只发布 `TomChat-Setup.exe`。不发免安装 zip：用户常常不解压就直接双击，结果报缺 DLL。
+- 覆盖安装前，安装程序先删掉旧的 `{app}\_internal`，避免新旧文件混在一起。
+- 软件内更新在 Windows 上用 `os.startfile(..., "runas", ...)` 启动安装包，不能用 `Popen`，否则会报 740（需要提升权限）。
+- macOS 的 `LSMinimumSystemVersion` 要和打包进去的 Qt 实际最低系统版本一致，由 `check_macos_minos.py` 检查。
+
+## 推送前本地至少要做
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+bash packaging/build_macos.sh   # 会对解压后的 .app 跑 --self-check
+```
+
+推送后看 GitHub Actions「桌面安装包」：两个平台都通过才算发布成功。失败时，CI 日志里会打印自检报告，写明是哪一项、哪个模块出的问题。

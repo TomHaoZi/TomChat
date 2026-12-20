@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import ipaddress
 import os
 import socket
 import struct
 import time
 from collections.abc import Callable
+
+from src.netif import bind_physical, physical_ipv4, proxy_tun
 
 PUNCH_MAGIC = b"ECP1"
 MEDIA_MAGIC = b"ECM1"
@@ -26,7 +27,6 @@ DIRECT_WAIT = 0.35
 # 这么久没收到对方的包，就当直连断了，改回服务器转发，同时继续打洞。
 DIRECT_ALIVE = 2.0
 SOCKET_BUFFER = 1 << 20
-_PROXY_TUN_NET = ipaddress.ip_network("198.18.0.0/15")
 
 
 def local_ipv4() -> list[str]:
@@ -45,19 +45,12 @@ def local_ipv4() -> list[str]:
             found.append(info[4][0])
     except OSError:
         pass
+    found.extend(physical_ipv4())
     ordered: list[str] = []
     for ip in found:
-        if ip and ip not in ordered and not ip.startswith("0.") and not _proxy_tun(ip):
+        if ip and ip not in ordered and not ip.startswith("0.") and not proxy_tun(ip):
             ordered.append(ip)
     return ordered
-
-
-def _proxy_tun(ip: str) -> bool:
-    """Clash/Surge 等 TUN 代理占用 198.18.0.0/15，对方连不到这个地址。"""
-    try:
-        return ipaddress.ip_address(ip) in _PROXY_TUN_NET
-    except ValueError:
-        return False
 
 
 def _stun_once(sock: socket.socket, host: str, port: int, timeout: float) -> str:
@@ -152,6 +145,7 @@ class DirectCall:
                 self.sock.setsockopt(socket.SOL_SOCKET, option, SOCKET_BUFFER)
             except OSError:
                 pass
+        bind_physical(self.sock)
         self.sock.bind(("0.0.0.0", 0))
         self.sock.setblocking(False)
         self.peer: tuple[str, int] | None = None

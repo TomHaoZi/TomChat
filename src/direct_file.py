@@ -18,6 +18,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 
+from src.netif import bind_physical
 from src.direct_call import local_ipv4, parse_candidate, parse_stun_mapped, stun_request, STUN_SERVERS
 
 FILE_MAGIC = b"ECF1"
@@ -629,6 +630,7 @@ class DirectFileOffer:
         sock = self._server.sockets[0]
         self.tcp_port = int(sock.getsockname()[1])
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        bind_physical(udp)
         udp.bind(("0.0.0.0", 0))
         udp.setblocking(False)
         _tune(udp)
@@ -820,6 +822,7 @@ class DirectFilePull:
         if file_token(self.key, self.file_id) != self.token:
             raise OSError("直连校验失败")
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        bind_physical(sock)
         sock.bind(("0.0.0.0", 0))
         sock.setblocking(False)
         _tune(sock)
@@ -953,6 +956,18 @@ async def receive_direct(
         pull.close()
 
 
+async def _connect_physical(target: tuple[str, int]):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        bind_physical(sock)
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, target)
+    except BaseException:
+        sock.close()
+        raise
+    return await asyncio.open_connection(sock=sock)
+
+
 async def _receive_tcp(
     target: tuple[str, int],
     file_id: bytes,
@@ -960,7 +975,7 @@ async def _receive_tcp(
     chunks: int,
     write_chunk: ChunkWriter,
 ) -> None:
-    reader, writer = await asyncio.wait_for(asyncio.open_connection(target[0], target[1]), timeout=TCP_WAIT)
+    reader, writer = await asyncio.wait_for(_connect_physical(target), timeout=TCP_WAIT)
     try:
         writer.write(FILE_MAGIC + file_id + token)
         await writer.drain()
