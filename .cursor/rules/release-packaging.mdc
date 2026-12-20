@@ -23,7 +23,7 @@ Windows 用户只做两件事：双击 `TomChat-Setup.exe` 装好，以后在软
   - Windows：用 `TomChat-Setup.exe` 全新安装后的 `TomChat.exe`，以及在已发布旧版本上覆盖安装（等同软件内更新）后的 `TomChat.exe`。
   - 任何一项自检失败，CI 就失败，不发布。
 - Windows 的运行库（`vcruntime140*.dll`、`msvcp140*.dll`、`python3.dll`）必须放在 `_internal` 里；安装包另带 `vc_redist.x64.exe` 兜底。
-- Windows 只发布 `TomChat-Setup.exe`。不发免安装 zip：用户常常不解压就直接双击，结果报缺 DLL。
+- Windows 用户拿到的只能是安装程序：`TomChat-Windows.zip` 里也只放 `TomChat-Setup.exe`。不发免安装目录：用户常常不解压就直接双击，结果报缺 DLL。
 - 覆盖安装前，安装程序先删掉旧的 `{app}\_internal`，避免新旧文件混在一起。
 - 软件内更新在 Windows 上用 `os.startfile(..., "runas", ...)` 启动安装包，不能用 `Popen`，否则会报 740（需要提升权限）。
 - macOS 的 `LSMinimumSystemVersion` 要和打包进去的 Qt 实际最低系统版本一致，由 `check_macos_minos.py` 检查。

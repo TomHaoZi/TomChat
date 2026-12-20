@@ -169,4 +169,13 @@ if ($Previous -and (Test-Path $Previous)) {
   Invoke-SelfCheck (Join-Path $InstallDir "TomChat.exe") "覆盖更新后"
   Uninstall-Silently $InstallDir
 }
+
+# 下载页上的 TomChat-Windows.zip 里只放安装程序。以前放的是免安装目录，
+# 很多人不解压就双击 TomChat.exe，结果报缺 DLL。
+$ZipDir = Join-Path $env:TEMP "TomChat-zip"
+if (Test-Path $ZipDir) { Remove-Item -Recurse -Force $ZipDir }
+New-Item -ItemType Directory -Force -Path $ZipDir | Out-Null
+Copy-Item $Setup (Join-Path $ZipDir "TomChat-Setup.exe")
+Compress-Archive -Path (Join-Path $ZipDir "*") -DestinationPath dist\release\TomChat-Windows.zip -Force
+Remove-Item -Recurse -Force $ZipDir
 Write-Host "Windows 安装包：dist\release\TomChat-Setup.exe"
