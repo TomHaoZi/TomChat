@@ -179,3 +179,19 @@ async def _slow_receiver() -> None:
     assert await waiter
     await offer.close()
     assert got == {0: chunks[0], 1: chunks[1], 2: chunks[2]}
+
+
+def test_ipv6_candidates_are_kept_and_tried_after_lan() -> None:
+    from src.direct_file import _clean_candidates, _tcp_order, parse_any_candidate
+
+    assert parse_any_candidate("[240e:b8f:bd52:b601::100c]:5000") == ("240e:b8f:bd52:b601::100c", 5000)
+    assert parse_any_candidate("[fe80::1]:5000") is None
+    assert parse_any_candidate("[240e::1]:0") is None
+    cleaned = _clean_candidates(["[240e:0b8f::1]:7", "192.168.0.3:9", "garbage"])
+    assert cleaned == ["[240e:b8f::1]:7", "192.168.0.3:9"]
+    assert _tcp_order(["8.8.8.8:1", "[240e::1]:2", "192.168.0.2:3", "127.0.0.1:4"]) == [
+        "127.0.0.1:4",
+        "192.168.0.2:3",
+        "[240e::1]:2",
+        "8.8.8.8:1",
+    ]

@@ -39,7 +39,13 @@ Name: "{autodesktop}\TomChat"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktop
 
 [Run]
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "正在安装缺少的运行库..."; Check: NeedsVCRedist; Flags: waituntilterminated
+; 放行防火墙：好友能直接连进来传文件、通话，用户也不会看到"是否允许访问网络"的弹窗。
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""TomChat"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""TomChat"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=any"; StatusMsg: "正在设置网络直连..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "打开 TomChat"; Flags: nowait postinstall
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""TomChat"""; Flags: runhidden waituntilterminated; RunOnceId: "TomChatFirewall"
 
 [Code]
 function NeedsVCRedist: Boolean;

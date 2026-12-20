@@ -18,7 +18,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 
-from src.netif import bind_physical
+from src.netif import bind_physical, global_ipv6
 from src.direct_call import local_ipv4, parse_candidate, parse_stun_mapped, stun_request, STUN_SERVERS
 
 FILE_MAGIC = b"ECF1"
@@ -32,6 +32,9 @@ CONNECT_WAIT = 6.0
 STALL_WAIT = 15.0
 UDP_WAIT = 6.0
 TCP_WAIT = 0.35
+TCP_BUFFER = 4 * 1024 * 1024
+# 公网 IPv6 的往返比局域网长，握手多给一点时间。
+TCP_V6_WAIT = 1.0
 # 1200 字节的分片加上头仍小于 1280，走 VPN、PPPoE 也不会被拆包丢掉。
 FRAG_PAYLOAD = 1200
 CHUNK_LIMIT = 8 * 1024 * 1024 + 64
@@ -72,17 +75,38 @@ def clean_peer_candidates(value: object) -> list[str]:
     return _clean_candidates(value)
 
 
+def parse_any_candidate(token: str) -> tuple[str, int] | None:
+    """IPv4 写成 a.b.c.d:port，IPv6 写成 [addr]:port。"""
+    if not token.startswith("["):
+        return parse_candidate(token)
+    host, sep, port_text = token[1:].partition("]:")
+    if not sep or not port_text.isdigit():
+        return None
+    try:
+        address = ipaddress.IPv6Address(host)
+    except ValueError:
+        return None
+    port = int(port_text)
+    if not address.is_global or not 1 <= port <= 65535:
+        return None
+    return str(address), port
+
+
+def format_candidate(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _clean_candidates(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
     found: list[str] = []
-    for item in value[:12]:
+    for item in value[:16]:
         if not isinstance(item, str):
             continue
-        parsed = parse_candidate(item)
+        parsed = parse_any_candidate(item)
         if parsed is None:
             continue
-        token = f"{parsed[0]}:{parsed[1]}"
+        token = format_candidate(*parsed)
         if token not in found:
             found.append(token)
     return found
@@ -101,9 +125,14 @@ def local_networks() -> list[ipaddress.IPv4Network]:
 
 
 def tcp_worth_trying(host: str) -> bool:
-    """同一台机器和同一局域网才先试 TCP。外网的内网地址连过去只会空等。"""
+    """同一台机器和同一局域网才先试 TCP。外网的内网地址连过去只会空等。
+
+    公网 IPv6 不经过 NAT，自己也有公网 IPv6 时值得直接连。
+    """
     if host.startswith("127."):
         return True
+    if ":" in host:
+        return bool(global_ipv6())
     try:
         address = ipaddress.IPv4Address(host)
     except ValueError:
@@ -607,12 +636,15 @@ class DirectFileOffer:
         self._serving_udp = False
         self._udp_mapped = ""
         self.tcp_port = 0
+        self._tcp_v6 = False
         self.udp_port = 0
         self._progress_at = time.monotonic()
         self.on_mapped: Callable[[str], None] | None = None
 
     def info(self) -> dict:
         tcp = [f"{ip}:{self.tcp_port}" for ip in local_ipv4()] if self.tcp_port else []
+        if self.tcp_port and self._tcp_v6:
+            tcp += [format_candidate(ip, self.tcp_port) for ip in global_ipv6()]
         udp = [f"{ip}:{self.udp_port}" for ip in local_ipv4()] if self.udp_port else []
         if self._udp_mapped and self._udp_mapped not in udp:
             udp.append(self._udp_mapped)
@@ -626,7 +658,8 @@ class DirectFileOffer:
         self._punch()
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._on_tcp, "0.0.0.0", 0)
+        listener, self._tcp_v6 = _dual_stack_listener()
+        self._server = await asyncio.start_server(self._on_tcp, sock=listener)
         sock = self._server.sockets[0]
         self.tcp_port = int(sock.getsockname()[1])
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -745,14 +778,25 @@ class DirectFileOffer:
             if sock is not None:
                 try:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_BUFFER)
                 except OSError:
                     pass
-            for index in range(self.chunks):
-                blob = await asyncio.to_thread(self.read_chunk, index)
-                writer.write(struct.pack("!II", index, len(blob)) + blob)
-                await writer.drain()
-                self._progress_at = time.monotonic()
+            # 读盘和发送并行：这一块在路上时，下一块已经在读了。
+            ahead = asyncio.ensure_future(asyncio.to_thread(self.read_chunk, 0)) if self.chunks else None
+            try:
+                for index in range(self.chunks):
+                    blob = await ahead
+                    ahead = (
+                        asyncio.ensure_future(asyncio.to_thread(self.read_chunk, index + 1))
+                        if index + 1 < self.chunks
+                        else None
+                    )
+                    writer.write(struct.pack("!II", index, len(blob)) + blob)
+                    await writer.drain()
+                    self._progress_at = time.monotonic()
+            finally:
+                if ahead is not None:
+                    ahead.cancel()
             writer.write(struct.pack("!II", 0xFFFFFFFF, 0))
             await writer.drain()
             self.completed += 1
@@ -838,8 +882,8 @@ class DirectFilePull:
 
     async def run(self) -> None:
         tcp_error: Exception | None = None
-        for candidate in self.direct.get("tcp") or []:
-            parsed = parse_candidate(candidate)
+        for candidate in _tcp_order(self.direct.get("tcp") or []):
+            parsed = parse_any_candidate(candidate)
             if parsed is None or not tcp_worth_trying(parsed[0]):
                 continue
             try:
@@ -956,8 +1000,50 @@ async def receive_direct(
         pull.close()
 
 
+def _dual_stack_listener() -> tuple[socket.socket, bool]:
+    """同一个端口同时收 IPv4 和 IPv6。系统不支持 IPv6 时只听 IPv4。"""
+    try:
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            sock.bind(("::", 0))
+        except OSError:
+            sock.close()
+            raise
+    except OSError:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("0.0.0.0", 0))
+        sock.listen(16)
+        sock.setblocking(False)
+        return sock, False
+    sock.listen(16)
+    sock.setblocking(False)
+    return sock, True
+
+
+def _tcp_order(candidates: list[str]) -> list[str]:
+    """本机、局域网最快，其次公网 IPv6，最后才是公网 IPv4。"""
+
+    def rank(item: str) -> int:
+        if item.startswith("127."):
+            return 0
+        if item.startswith("["):
+            return 2
+        parsed = parse_candidate(item)
+        if parsed is not None:
+            try:
+                if ipaddress.IPv4Address(parsed[0]).is_private:
+                    return 1
+            except ValueError:
+                pass
+        return 3
+
+    return sorted(candidates, key=rank)
+
+
 async def _connect_physical(target: tuple[str, int]):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = socket.AF_INET6 if ":" in target[0] else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         bind_physical(sock)
         sock.setblocking(False)
@@ -975,7 +1061,14 @@ async def _receive_tcp(
     chunks: int,
     write_chunk: ChunkWriter,
 ) -> None:
-    reader, writer = await asyncio.wait_for(_connect_physical(target), timeout=TCP_WAIT)
+    wait = TCP_V6_WAIT if ":" in target[0] else TCP_WAIT
+    reader, writer = await asyncio.wait_for(_connect_physical(target), timeout=wait)
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, TCP_BUFFER)
+        except OSError:
+            pass
     try:
         writer.write(FILE_MAGIC + file_id + token)
         await writer.drain()

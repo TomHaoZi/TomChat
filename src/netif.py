@@ -87,6 +87,38 @@ def physical_ipv4() -> list[str]:
     return [ip for _name, ip in physical_interfaces()]
 
 
+IPV6_BOUND_IF = 125
+_V6_PROBES = ("2400:3200::1", "2001:4860:4860::8888")
+
+
+def global_ipv6() -> list[str]:
+    """本机的公网 IPv6。国内宽带和手机大多有，不用穿 NAT 就能直连。
+
+    对公网地址 connect 一下 UDP 套接字不会发包，只让系统选出源地址。
+    """
+    found: list[str] = []
+    for probe in _V6_PROBES:
+        try:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        except OSError:
+            return found
+        try:
+            bind_physical(sock)
+            sock.connect((probe, 53))
+            ip = sock.getsockname()[0].split("%")[0]
+        except OSError:
+            continue
+        finally:
+            sock.close()
+        try:
+            parsed = ipaddress.IPv6Address(ip)
+        except ValueError:
+            continue
+        if parsed.is_global and parsed.ipv4_mapped is None and ip not in found:
+            found.append(ip)
+    return found
+
+
 def bind_physical(sock: socket.socket) -> bool:
     """让套接字只走物理网卡。做不到就原样返回 False，不影响正常使用。"""
     if sys.platform != "darwin":
@@ -96,7 +128,10 @@ def bind_physical(sock: socket.socket) -> bool:
         return False
     try:
         index = socket.if_nametoindex(interfaces[0][0])
-        sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, index)
+        if sock.family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, IPV6_BOUND_IF, index)
+        else:
+            sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, index)
         return True
     except OSError:
         return False
