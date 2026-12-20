@@ -59,9 +59,6 @@ kill "$APP_PID" 2>/dev/null || true
 wait "$APP_PID" 2>/dev/null || true
 ditto -c -k --keepParent dist/TomChat.app dist/release/TomChat-macOS.zip
 
-# 用户拿到的是压缩包。解开它，对解出来的程序再自检一遍。
-UNZIPPED="$(mktemp -d)"
-ditto -x -k dist/release/TomChat-macOS.zip "$UNZIPPED"
-"$UNZIPPED/TomChat.app/Contents/MacOS/TomChat" --self-check
-rm -rf "$UNZIPPED"
+# 只验证解压成功无法发现应用替换、启动回执或重开失败。
+python packaging/check_macos_update.py dist/release/TomChat-macOS.zip
 echo "macOS 安装包：dist/release/TomChat-macOS.zip"

@@ -270,6 +270,45 @@ def _center(win, name: str) -> QPoint:
     return item.mapToScene(item.boundingRect().center()).toPoint()
 
 
+def test_update_failure_keeps_old_window_and_allows_retry(qt, desktop, monkeypatch):
+    import threading
+
+    win, chat, _, _ = desktop
+    release = threading.Event()
+    calls = []
+
+    def fail(update, progress):
+        calls.append(update["version"])
+        progress("正在验证安装…")
+        release.wait(3)
+        raise RuntimeError("新版启动失败，已还原")
+
+    monkeypatch.setattr("src.update.install_update", fail)
+    chat._show_update_result({"version": "9.0.0"}, "", True)
+    settings = next(
+        w for w in qt.topLevelWindows() if w.title() == "设置" and QQmlEngine.contextForObject(w)
+        and QQmlEngine.contextForObject(w).engine() == QQmlEngine.contextForObject(win).engine()
+    )
+    settings.setProperty("section", 2)
+    settings.show()
+    _pump(qt)
+    button = settings.findChild(QQuickItem, "installUpdate")
+    QTest.mouseClick(settings, Qt.LeftButton, pos=_center(settings, "installUpdate"))
+    _pump(qt)
+    try:
+        assert chat.update["busy"] and not button.isEnabled()
+        assert chat.update["status"] == "正在验证安装…"
+        chat.installUpdate()
+        assert calls == ["9.0.0"]
+        assert not win.close()
+    finally:
+        release.set()
+    _pump(qt)
+    assert win.isVisible() and button.isEnabled() and chat.update["error"]
+    assert settings.findChild(QQuickItem, "updateStatus").property("text") == "新版启动失败，已还原"
+    settings.close()
+
+
 def test_compact_drawer_search_and_drafts(qt, desktop, tmp_path) -> None:
     win, chat, worker, _ = desktop
     sidebar = win.findChild(QQuickItem, "conversationSidebar")

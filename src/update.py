@@ -7,17 +7,17 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import json
 import os
 import ssl
-import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from src.version import APP_VERSION
 
@@ -128,9 +128,16 @@ def available_update(manifest: dict[str, Any] | None = None) -> dict[str, Any] |
     digest = str(package.get("sha256") or "").lower()
     if not name or len(digest) != 64:
         return None
+    notes = str(data.get("notes") or "有新版本")
+    if platform == "macos" and (running := frozen_install()):
+        from src.mac_update import install_target
+
+        target = install_target(running)
+        if target != running:
+            notes = f"当前在只读位置运行。更新将安装到 {target}，以后请从该位置打开。"
     return {
         "version": str(data.get("version")),
-        "notes": str(data.get("notes") or "有新版本"),
+        "notes": notes,
         "name": name,
         "sha256": digest,
         "platform": platform,
@@ -160,47 +167,59 @@ def frozen_install() -> Path | None:
     if not getattr(sys, "frozen", False):
         return None
     exe = Path(sys.executable).resolve()
-    if sys.platform == "darwin" and exe.parent.name == "MacOS":
+    if sys.platform == "darwin":
+        if exe.parent.name != "MacOS" or exe.parent.parent.name != "Contents" or exe.parents[2].suffix != ".app":
+            return None
         return exe.parents[2]
     return exe
 
 
-def apply_update(package: Path) -> None:
+def _confirm_mac_release(update: dict[str, Any]) -> None:
+    # 镜像可提供下载加速，但不能单独决定要在本机启动哪个程序。
+    for url in (MANIFEST_URLS[0], MANIFEST_URLS[-1]):
+        try:
+            data = json.loads(_fetch(f"{url}?t={int(time.time())}"))
+        except (OSError, urllib.error.URLError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("version") != update["version"]:
+            continue
+        mac = data.get("macos")
+        if (isinstance(mac, dict) and mac.get("name") == update["name"] == "TomChat-macOS.zip"
+                and mac.get("sha256") == update["sha256"]):
+            return
+    raise RuntimeError("无法核实官方更新包，请重新检查更新后再试。")
+
+
+def install_update(update: dict[str, Any], status: Callable[[str], None]) -> None:
     target = frozen_install()
     if target is None:
         raise RuntimeError("请先安装 TomChat，再在软件里更新")
+    if not is_newer(update["version"]):
+        raise RuntimeError("更新版本无效，请重新检查更新")
     if sys.platform == "win32":
-        # 安装包要管理员权限，直接 Popen 会报 740（需要提升权限）。
-        # runas 会弹出 UAC 确认，用户点「是」后静默安装并重新打开。
+        package = Path(tempfile.gettempdir()) / "TomChat-Setup.exe"
+        download_package(update, package)
+        # 安装器要在本进程退出后继续读取文件。
         os.startfile(  # type: ignore[attr-defined]
-            str(package),
-            "runas",
-            "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /SUPPRESSMSGBOXES",
+            str(package), "runas", "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /SUPPRESSMSGBOXES",
         )
         return
     if sys.platform != "darwin":
         raise RuntimeError("这个系统还不能在软件里更新")
-    script = Path(tempfile.gettempdir()) / "tomchat-update.sh"
-    script.write_text(
-        "#!/bin/bash\n"
-        "set -euo pipefail\n"
-        "APP=\"$1\"\n"
-        "ZIP=\"$2\"\n"
-        "PID=\"$3\"\n"
-        "while kill -0 \"$PID\" 2>/dev/null; do sleep 0.2; done\n"
-        "TMP=\"$(mktemp -d)\"\n"
-        "ditto -x -k \"$ZIP\" \"$TMP\"\n"
-        "FOUND=\"$(find \"$TMP\" -name TomChat.app -maxdepth 3 | head -n 1)\"\n"
-        "test -n \"$FOUND\"\n"
-        "rm -rf \"$APP\"\n"
-        "ditto \"$FOUND\" \"$APP\"\n"
-        "xattr -dr com.apple.quarantine \"$APP\" || true\n"
-        "open \"$APP\"\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    subprocess.Popen(
-        ["/bin/bash", str(script), str(target), str(package), str(os.getpid())],
-        close_fds=True,
-        start_new_session=True,
-    )
+    from src.mac_update import install, install_target
+
+    target = install_target(target)
+    try:
+        _confirm_mac_release(update)
+        with tempfile.TemporaryDirectory(prefix="tomchat-download-", ignore_cleanup_errors=True) as folder:
+            package = Path(folder) / "TomChat-macOS.zip"
+            download_package(update, package)
+            status("正在安装并验证新版本，请稍候…")
+            install(package, target, update["version"])
+    except Exception as exc:
+        logging.getLogger("tomchat.update").exception("Mac 更新未完成：%s", target)
+        if isinstance(exc, PermissionError):
+            raise RuntimeError(f"没有权限更新 {target}。请用 Finder 将新版拖入「应用程序」替换旧版。") from exc
+        if not isinstance(exc, RuntimeError):
+            raise RuntimeError("更新未完成。请检查磁盘空间和安装权限，或手动安装新版。") from exc
+        raise

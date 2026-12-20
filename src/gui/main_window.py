@@ -311,6 +311,7 @@ class FilePreviewBar(QWidget):
 
 class MainWindow(QMainWindow):
     updateChecked = Signal(object, str, bool)
+    updateProgress = Signal(str)
     updateFinished = Signal(str)
 
     def __init__(self, worker: EngineWorker, initial: dict[str, Any]) -> None:
@@ -404,6 +405,7 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.update_bar)
         self._pending_update: dict | None = None
         self.updateChecked.connect(self._show_update_result)
+        self.updateProgress.connect(self._show_update_progress)
         self.updateFinished.connect(self._finish_update)
 
         body = QHBoxLayout()
@@ -3340,6 +3342,8 @@ class MainWindow(QMainWindow):
             self.rebuild_conversations()
 
     def check_update(self, manual: bool = False) -> None:
+        if not self.update_button.isEnabled():
+            return
         if manual and hasattr(self, "update_status"):
             self.update_status.setText("正在检查更新…")
 
@@ -3357,6 +3361,8 @@ class MainWindow(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def _show_update_result(self, found: object, error: str, manual: bool) -> None:
+        if not self.update_button.isEnabled():
+            return
         if error:
             if manual and hasattr(self, "update_status"):
                 self.update_status.setText("暂时检查不到更新")
@@ -3374,18 +3380,16 @@ class MainWindow(QMainWindow):
 
     def install_update(self) -> None:
         update = self._pending_update
-        if not update:
+        if not update or not self.update_button.isEnabled():
             return
         self.update_button.setEnabled(False)
-        self.update_label.setText("正在下载更新…")
+        self._show_update_progress("正在下载更新…")
 
         def work() -> None:
-            from src.update import apply_update, download_package
-
             try:
-                dest = Path(tempfile.gettempdir()) / str(update["name"])
-                download_package(update, dest)
-                apply_update(dest)
+                from src.update import install_update
+
+                install_update(update, self.updateProgress.emit)
                 error = ""
             except Exception as exc:
                 error = str(exc) or "更新失败"
@@ -3393,15 +3397,24 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _show_update_progress(self, status: str) -> None:
+        self.update_label.setText(status)
+        if hasattr(self, "update_status"):
+            self.update_status.setText(status)
+
     def _finish_update(self, error: str) -> None:
         if error:
             self.update_button.setEnabled(True)
-            self.update_label.setText(error)
+            self._show_update_progress(error)
             return
+        self.update_button.setEnabled(True)
         self.update_label.setText("更新已开始，软件即将重新打开")
         QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.update_button.isEnabled():
+            event.ignore()
+            return
         self._cancel_voice()
         self._stop_voice_playback()
         if self._call_phase not in {"", "idle"}:

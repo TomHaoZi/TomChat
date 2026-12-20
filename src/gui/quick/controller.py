@@ -143,6 +143,7 @@ class ChatController(QObject):
     scrollToEnd = Signal(bool)
     newBelow = Signal(int)
     updateChecked = Signal(object, str, bool)
+    updateProgress = Signal(str)
     updateFinished = Signal(str)
     pickRequested = Signal(str)
 
@@ -182,7 +183,8 @@ class ChatController(QObject):
         self._room_view: dict[str, Any] = {}
         self._room_ids = [r for r in str(self.data.get("rooms") or "").split(",") if r]
         self._room_error = ""
-        self._update: dict[str, Any] = {}
+        self._update_busy = False
+        self._update_error = False
         self._update_status = ""
         self._pending_update: dict | None = None
         self._opening_video = False
@@ -230,6 +232,7 @@ class ChatController(QObject):
         self._clock_timer.setInterval(1000)
         self._clock_timer.timeout.connect(self.callChanged.emit)
         self.updateChecked.connect(self._show_update_result)
+        self.updateProgress.connect(self._show_update_progress)
         self.updateFinished.connect(self._finish_update)
         self._wire(worker)
         self._actions = MessageActions(self)
@@ -363,6 +366,8 @@ class ChatController(QObject):
         found = self._pending_update or {}
         return {
             "available": bool(found),
+            "busy": self._update_busy,
+            "error": self._update_error,
             "version": str(found.get("version") or ""),
             "notes": str(found.get("notes") or ""),
             "status": self._update_status,
@@ -2212,7 +2217,10 @@ class ChatController(QObject):
         self._run_update_check(manual=True)
 
     def _run_update_check(self, manual: bool = False) -> None:
+        if self._update_busy:
+            return
         if manual:
+            self._update_error = False
             self._update_status = "正在检查更新…"
             self.updateChanged.emit()
 
@@ -2229,11 +2237,15 @@ class ChatController(QObject):
         threading.Thread(target=work, daemon=True).start()
 
     def _show_update_result(self, found: object, error: str, manual: bool) -> None:
+        if self._update_busy or (not manual and self._update_error):
+            return
+        self._update_error = bool(error and manual)
         if error:
             if manual:
                 self._update_status = "暂时检查不到更新"
         elif not isinstance(found, dict):
             if manual:
+                self._pending_update = None
                 self._update_status = "已经是最新版本"
         else:
             self._pending_update = found
@@ -2243,18 +2255,17 @@ class ChatController(QObject):
     @Slot()
     def installUpdate(self) -> None:
         update = self._pending_update
-        if not update:
+        if not update or self._update_busy:
             return
-        self._update_status = "正在下载更新…"
-        self.updateChanged.emit()
+        self._update_busy = True
+        self._update_error = False
+        self._show_update_progress("正在下载更新…")
 
         def work() -> None:
-            from src.update import apply_update, download_package
-
             try:
-                dest = Path(tempfile.gettempdir()) / str(update["name"])
-                download_package(update, dest)
-                apply_update(dest)
+                from src.update import install_update
+
+                install_update(update, self.updateProgress.emit)
                 error = ""
             except Exception as exc:
                 error = str(exc) or "更新失败"
@@ -2262,10 +2273,18 @@ class ChatController(QObject):
 
         threading.Thread(target=work, daemon=True).start()
 
+    @Slot(str)
+    def _show_update_progress(self, status: str) -> None:
+        self._update_status = status
+        self.updateChanged.emit()
+
+    @Slot(str)
     def _finish_update(self, error: str) -> None:
+        self._update_busy = False
         if error:
-            self._update_status = error
-            self.updateChanged.emit()
+            self._update_error = True
+            self._show_update_progress(error)
+            self.toast.emit(error, True)
             return
         self._update_status = "更新已开始，软件即将重新打开"
         self.updateChanged.emit()

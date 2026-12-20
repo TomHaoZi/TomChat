@@ -68,7 +68,7 @@ Rectangle {
         MenuSeparator {
             contentItem: Rectangle { implicitHeight: 1; color: Theme.line }
         }
-        WxMenuItem { text: "退出登录"; danger: true; onTriggered: app.logout() }
+        WxMenuItem { text: "退出登录"; enabled: !root.chat.update.busy; danger: true; onTriggered: app.logout() }
     }
 
     component NavItem: AbstractButton {

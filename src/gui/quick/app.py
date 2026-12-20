@@ -276,6 +276,10 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     app._tomchat = (engine, bridge)  # type: ignore[attr-defined]
     app.aboutToQuit.connect(bridge.shutdown)
+    if sys.platform == "darwin" and any(window.isVisible() for window in app.topLevelWindows()):
+        from src.mac_update import notify_ready
+
+        QTimer.singleShot(0, notify_ready)
     try:
         from src.gui import permissions
 

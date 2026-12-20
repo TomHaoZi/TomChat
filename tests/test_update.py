@@ -72,6 +72,22 @@ def test_prepare_https_uses_bundled_certificates(monkeypatch) -> None:
     assert Path(chosen).is_file()
 
 
+def test_windows_update_still_uses_elevated_installer(tmp_path, monkeypatch):
+    from src import update
+
+    calls = []
+    monkeypatch.setattr(update.sys, "platform", "win32")
+    monkeypatch.setattr(update, "frozen_install", lambda: tmp_path / "TomChat.exe")
+    monkeypatch.setattr(update.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(update, "_fetch", lambda url, timeout: b"installer")
+    monkeypatch.setattr(update.os, "startfile", lambda *args: calls.append(args), raising=False)
+    entry = {"version": "9.0.0", "name": "TomChat-Setup.exe", "sha256": hashlib.sha256(b"installer").hexdigest()}
+    update.install_update(entry, lambda status: None)
+    (path, verb, args), = calls
+    assert Path(path).read_bytes() == b"installer"
+    assert verb == "runas" and "/CLOSEAPPLICATIONS" in args
+
+
 def test_download_rejects_wrong_hash(tmp_path: Path, monkeypatch) -> None:
     payload = b"tomchat-update"
     monkeypatch.setattr("src.update._fetch", lambda url, timeout=4: payload)

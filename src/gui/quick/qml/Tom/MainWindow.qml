@@ -8,6 +8,12 @@ ApplicationWindow {
     id: win
     required property QtObject chat
     objectName: "mainWindow"
+    onClosing: (event) => {
+        if (win.chat.update.busy) {
+            event.accepted = false
+            settings.openAt(2)
+        }
+    }
     width: Math.min(1040, Screen.desktopAvailableWidth)
     height: Math.min(720, Screen.desktopAvailableHeight)
     minimumWidth: 520

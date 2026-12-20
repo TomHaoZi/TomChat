@@ -118,4 +118,9 @@ def run(argv: list[str] | None = None) -> int:
         )
     else:
         controller.show()
+        if sys.platform == "darwin":
+            from PySide6.QtCore import QTimer
+            from src.mac_update import notify_ready
+
+            QTimer.singleShot(0, notify_ready)
     return app.exec()

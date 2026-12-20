@@ -156,8 +156,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "TomChat",
             "CFBundleDisplayName": "TomChat",
-            "CFBundleShortVersionString": "1.5.0",
-            "CFBundleVersion": "1.5.0",
+            "CFBundleShortVersionString": "1.5.1",
+            "CFBundleVersion": "1.5.1",
             "NSHighResolutionCapable": True,
             "NSLocalNetworkUsageDescription": "TomChat 需要访问局域网，以便在设备之间直接传送加密文件。",
             "NSMicrophoneUsageDescription": "TomChat 需要麦克风来发送语音和通话。",

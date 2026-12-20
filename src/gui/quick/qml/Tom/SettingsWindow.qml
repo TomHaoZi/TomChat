@@ -187,25 +187,32 @@ Window {
                     Text { text: "版本更新"; color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
                     Text { text: "当前版本 " + win.chat.version; color: Theme.text2; font.pixelSize: 13 }
                     Text {
+                        objectName: "updateStatus"
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
                         visible: (win.chat.update.status || "") !== ""
                         text: win.chat.update.status || ""
-                        color: win.chat.update.available ? Theme.green : Theme.text2
+                        color: win.chat.update.error ? Theme.red : win.chat.update.available ? Theme.green : Theme.text2
                         font.pixelSize: 13
                     }
                     Text {
                         visible: (win.chat.update.notes || "") !== ""
                         Layout.fillWidth: true
                         text: win.chat.update.notes || ""
+                        textFormat: Text.PlainText
                         color: Theme.text2
                         font.pixelSize: 12
                         wrapMode: Text.Wrap
                     }
                     RowLayout {
                         spacing: 10
-                        WxButton { text: "检查更新"; onClicked: win.chat.checkUpdate() }
+                        WxButton { text: "检查更新"; enabled: !win.chat.update.busy; onClicked: win.chat.checkUpdate() }
                         WxButton {
+                            objectName: "installUpdate"
                             visible: win.chat.update.available === true
-                            text: "立即更新"
+                            enabled: !win.chat.update.busy
+                            text: win.chat.update.busy ? "正在更新…" : "立即更新"
                             kind: "primary"
                             onClicked: win.chat.installUpdate()
                         }
