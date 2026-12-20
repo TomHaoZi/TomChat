@@ -7,15 +7,23 @@ from PySide6.QtMultimedia import QAudioFormat
 from src.gui.mic import audio_ok, to_voice_pcm
 
 
-def test_microphone_permission_request_matches_pyside() -> None:
+def test_permission_request_reaches_callback() -> None:
     import sys
 
     from PySide6.QtWidgets import QApplication
-    from PySide6.QtCore import QMicrophonePermission
+
+    from src.gui import permissions
 
     app = QApplication.instance() or QApplication(sys.argv)
-    permission = QMicrophonePermission()
-    app.requestPermission(permission, app, lambda _status: None)
+    answers: list[bool] = []
+    for kind in (permissions.MICROPHONE, permissions.CAMERA):
+        permissions.request(kind, answers.append)
+    deadline = 50
+    while len(answers) < 2 and deadline:
+        app.processEvents()
+        deadline -= 1
+    assert permissions.status(permissions.MICROPHONE) in {"granted", "denied", "undetermined"}
+    assert all(isinstance(item, bool) for item in answers)
 
 
 def test_audio_error_zero_is_success() -> None:

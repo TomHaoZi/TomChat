@@ -172,6 +172,13 @@ def _clean_file_peer(raw: object) -> dict[str, Any]:
     return {"id": file_id, "udp": udp, "direct": direct}
 
 
+def engine_loop_factory():
+    """Windows 默认的 Proactor 循环不支持 add_reader，直连通话和直传会收不到包。"""
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop
+    return None
+
+
 def split_dm_conv(conv: str) -> tuple[str, str | None]:
     """拆分 `dm:名字#线程`。旧格式 `dm:名字` 的线程为 None。"""
     body = conv[3:] if conv.startswith("dm:") else conv
@@ -268,8 +275,10 @@ class ChatEngine:
     _call_pump_task: asyncio.Task | None = None
     _direct: DirectCall | None = None
     _direct_task: asyncio.Task | None = None
+    _direct_poll_task: asyncio.Task | None = None
     _video_parts: dict[int, dict[int, bytes]] = field(default_factory=dict)
     _video_need: dict[int, int] = field(default_factory=dict)
+    _video_sending: bool = False
 
     @classmethod
     def open(cls, username: str, password: str, db_path: str) -> ChatEngine:
@@ -1123,7 +1132,7 @@ class ChatEngine:
 
     def _stop_call_tasks(self) -> None:
         current = asyncio.current_task()
-        for attr in ("_call_timer_task", "_call_pump_task", "_direct_task"):
+        for attr in ("_call_timer_task", "_call_pump_task", "_direct_task", "_direct_poll_task"):
             task = getattr(self, attr)
             setattr(self, attr, None)
             if task is not None and task is not current and not task.done():
@@ -1132,6 +1141,7 @@ class ChatEngine:
         self._close_direct()
         self._video_parts.clear()
         self._video_need.clear()
+        self._video_sending = False
 
     def _finish_call(self, session: CallSession, text: str) -> None:
         if self._call is not session:
@@ -1257,13 +1267,22 @@ class ChatEngine:
             return
         if not isinstance(jpeg, (bytes, bytearray)) or not jpeg or len(jpeg) > MAX_CALL_VIDEO_BYTES:
             return
+        if self._video_sending:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        self._video_sending = True
         loop.create_task(self._send_video_frame(bytes(jpeg)))
 
     async def _send_video_frame(self, jpeg: bytes) -> None:
+        try:
+            await self._send_video_pieces(jpeg)
+        finally:
+            self._video_sending = False
+
+    async def _send_video_pieces(self, jpeg: bytes) -> None:
         session = self._call
         if session is None or session.phase != "active":
             return
@@ -1295,9 +1314,6 @@ class ChatEngine:
         direct = self._direct
         blob = bytes([session.direction]) + seq.to_bytes(4, "big") + ciphertext
         if direct is not None and direct.ready and direct.send_media(blob):
-            session.path = "direct"
-            return
-        if session.path != "relay":
             return
         if not self.connected or self.ws is None:
             return
@@ -1341,7 +1357,7 @@ class ChatEngine:
         try:
             asyncio.get_running_loop().add_reader(direct.fileno(), direct.drain)
         except Exception:
-            session.path = "relay"
+            self._direct_poll_task = asyncio.create_task(self._poll_direct(direct))
         if session.peer_cands:
             direct.set_targets(session.peer_cands)
         direct.on_mapped = lambda mapped, current=session: self._direct_mapped(current, mapped)
@@ -1353,6 +1369,14 @@ class ChatEngine:
         except Exception:
             self.last_error = "直连地址没有发出去"
         self._direct_task = asyncio.create_task(self._direct_loop(session))
+
+    async def _poll_direct(self, direct: DirectCall) -> None:
+        try:
+            while self._direct is direct:
+                direct.drain()
+                await asyncio.sleep(0.004)
+        except asyncio.CancelledError:
+            return
 
     def _direct_mapped(self, session: CallSession, mapped: str) -> None:
         direct = self._direct
@@ -1369,29 +1393,26 @@ class ChatEngine:
 
     async def _direct_loop(self, session: CallSession) -> None:
         started = time.time()
-        announced = ""
         try:
             while self._call is session:
                 direct = self._direct
                 if direct is None:
                     return
                 direct.punch()
-                if direct.ready and session.path != "direct":
+                ready = direct.ready
+                if ready and session.path != "direct":
                     session.path = "direct"
                     self._emit_call()
-                    announced = "direct"
                 elif (
-                    not direct.ready
+                    not ready
                     and session.phase == "active"
                     and session.path != "relay"
-                    and time.time() - started >= DIRECT_WAIT
+                    and (session.path == "direct" or time.time() - started >= DIRECT_WAIT)
                 ):
                     session.path = "relay"
                     self._emit_call()
-                    announced = "relay"
-                elif announced == "direct" and not direct.ready:
-                    session.path = ""
-                await asyncio.sleep(0.05)
+                # 打通之后放慢心跳，只用来发现直连断了。
+                await asyncio.sleep(0.25 if ready else 0.05)
         except asyncio.CancelledError:
             return
 
@@ -2737,8 +2758,8 @@ class ChatEngine:
                 os.close(out)
 
     async def _download_relay(self, meta: Any, local_id: str, dest: Path | None) -> None:
-        """直连没成时改走服务器。对方可能还在等直连，所以文件尚未出现时要再等一会儿。"""
-        deadline = time.monotonic() + 45
+        """直连没成时改走服务器。对方可能还在等直连或正在上传大文件，所以要多等一会儿。"""
+        deadline = time.monotonic() + 20 * 60
         while True:
             try:
                 if dest is None:
@@ -4021,7 +4042,7 @@ def main() -> None:
     if args.db is None:
         args.db = f"data/{args.user}.db"
     try:
-        asyncio.run(async_main(args))
+        asyncio.run(async_main(args), loop_factory=engine_loop_factory())
     except KeyboardInterrupt:
         sys.exit(0)
     except SystemExit:

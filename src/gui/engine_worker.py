@@ -11,7 +11,13 @@ from typing import Any
 from PySide6.QtCore import QThread, Signal
 
 from src.attachments import attachment_view, preview_text
-from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, restore_account_vault, split_dm_conv
+from src.client import (
+    IMAGE_PREVIEW_LIMIT,
+    ChatEngine,
+    engine_loop_factory,
+    restore_account_vault,
+    split_dm_conv,
+)
 from src.endpoints import default_host, default_port, remember_connected_uri, resolve_connection_uris
 from src.paths import user_db_path
 from src.protocol import ProtocolError, fingerprint
@@ -76,7 +82,7 @@ class EngineWorker(QThread):
 
     def run(self) -> None:
         try:
-            asyncio.run(self._main())
+            asyncio.run(self._main(), loop_factory=engine_loop_factory())
         except Exception as exc:
             self.fatalError.emit(str(exc))
 

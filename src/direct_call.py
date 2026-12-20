@@ -22,6 +22,9 @@ STUN_SERVERS = (
     ("stun.l.google.com", 19302),
 )
 DIRECT_WAIT = 0.35
+# 这么久没收到对方的包，就当直连断了，改回服务器转发，同时继续打洞。
+DIRECT_ALIVE = 2.0
+SOCKET_BUFFER = 1 << 20
 
 
 def local_ipv4() -> list[str]:
@@ -123,13 +126,22 @@ def parse_candidate(token: str) -> tuple[str, int] | None:
 
 
 class DirectCall:
-    """一条通话一条 UDP 套接字。收到合法打洞包后锁定对端地址。"""
+    """一条通话一条 UDP 套接字。
+
+    打洞包里带一个"我听得到你"的标记。只有双方都确认听得到对方，
+    才算直连可用；否则一边直发、一边收不到，就成了单向通话。
+    """
 
     def __init__(self, key: bytes, call_id: bytes, on_media: Callable[[bytes], None]) -> None:
         self.key = key
         self.call_id = call_id
         self.on_media = on_media
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET, option, SOCKET_BUFFER)
+            except OSError:
+                pass
         self.sock.bind(("0.0.0.0", 0))
         self.sock.setblocking(False)
         self.peer: tuple[str, int] | None = None
@@ -138,14 +150,21 @@ class DirectCall:
         self.mapped = ""
         self._stun_tid = b""
         self.on_mapped: Callable[[str], None] | None = None
+        self.last_heard = 0.0
+        self.peer_hears_us = 0.0
 
     @property
     def port(self) -> int:
         return int(self.sock.getsockname()[1])
 
+    def hears_peer(self, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        return self.peer is not None and current - self.last_heard < DIRECT_ALIVE
+
     @property
     def ready(self) -> bool:
-        return self.peer is not None
+        now = time.monotonic()
+        return self.hears_peer(now) and now - self.peer_hears_us < DIRECT_ALIVE
 
     def local_candidates(self) -> list[str]:
         port = self.port
@@ -217,9 +236,14 @@ class DirectCall:
         except OSError:
             pass
 
+    def _punch_mac(self, flag: int) -> bytes:
+        return hmac.new(
+            self.key, PUNCH_MAGIC + self.call_id + bytes([flag]), hashlib.sha256
+        ).digest()[:16]
+
     def _punch_packet(self) -> bytes:
-        mac = hmac.new(self.key, PUNCH_MAGIC + self.call_id, hashlib.sha256).digest()[:16]
-        return PUNCH_MAGIC + self.call_id + mac
+        flag = 1 if self.hears_peer() else 0
+        return PUNCH_MAGIC + self.call_id + bytes([flag]) + self._punch_mac(flag)
 
     def _accept(self, data: bytes, addr: tuple[str, int]) -> None:
         if self._stun_tid and not self.mapped:
@@ -230,21 +254,31 @@ class DirectCall:
                 if callback is not None:
                     callback(mapped)
                 return
-        if data.startswith(PUNCH_MAGIC) and len(data) == 4 + 16 + 16:
+        now = time.monotonic()
+        source = (addr[0], int(addr[1]))
+        if data.startswith(PUNCH_MAGIC) and len(data) == 4 + 16 + 1 + 16:
             call_id = data[4:20]
-            mac = data[20:]
-            expect = hmac.new(self.key, PUNCH_MAGIC + self.call_id, hashlib.sha256).digest()[:16]
-            if call_id == self.call_id and hmac.compare_digest(mac, expect):
-                self.peer = (addr[0], int(addr[1]))
-                try:
-                    self.sock.sendto(self._punch_packet(), self.peer)
-                except OSError:
-                    pass
+            flag = data[20]
+            if call_id != self.call_id or flag not in (0, 1):
+                return
+            if not hmac.compare_digest(data[21:], self._punch_mac(flag)):
+                return
+            if self.peer is None or source == self.peer or not self.hears_peer(now):
+                self.peer = source
+            if source != self.peer:
+                return
+            self.last_heard = now
+            if flag:
+                self.peer_hears_us = now
+            try:
+                self.sock.sendto(self._punch_packet(), self.peer)
+            except OSError:
+                pass
             return
         if not data.startswith(MEDIA_MAGIC) or len(data) < 4 + 16 + 16:
             return
         if data[4:20] != self.call_id:
             return
-        if self.peer is None:
-            self.peer = (addr[0], int(addr[1]))
+        if self.peer is not None and source == self.peer:
+            self.last_heard = now
         self.on_media(data[20:])

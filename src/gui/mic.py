@@ -24,21 +24,10 @@ def audio_ok(error) -> bool:
         return False
 
 
-def request_microphone() -> None:
-    app = QCoreApplication.instance()
-    if app is None or not hasattr(Qt, "PermissionStatus"):
-        return
-    try:
-        from PySide6.QtCore import QMicrophonePermission
+def request_microphone(done=None) -> None:
+    from src.gui import permissions
 
-        permission = QMicrophonePermission()
-        status = app.checkPermission(permission)
-        if status == Qt.PermissionStatus.Undetermined:
-            # PySide6 的 requestPermission 要三个参数：权限、接收对象、回调。
-            # 参数不对时不能让整个程序启动失败。
-            app.requestPermission(permission, app, lambda _status: None)
-    except Exception:
-        return
+    permissions.request(permissions.MICROPHONE, done)
 
 
 def microphone_denied() -> bool:
@@ -53,7 +42,6 @@ def microphone_denied() -> bool:
 
 
 def open_microphone() -> tuple[QAudioSource, object, QAudioFormat] | str:
-    request_microphone()
     devices = [device for device in QMediaDevices.audioInputs() if not device.isNull()]
     default = QMediaDevices.defaultAudioInput()
     ordered = []
@@ -81,9 +69,9 @@ def open_microphone() -> tuple[QAudioSource, object, QAudioFormat] | str:
 
 def _open_failure(fallback: str) -> str:
     if microphone_denied():
-        if sys.platform == "darwin":
-            return "请在系统设置的隐私与安全性里允许 TomChat 使用麦克风"
-        return "系统没有允许 TomChat 使用麦克风"
+        from src.gui import permissions
+
+        return permissions.denied_text(permissions.MICROPHONE)
     return fallback
 
 
@@ -140,6 +128,78 @@ def to_voice_pcm(raw: bytes, fmt: QAudioFormat) -> bytes:
         elif sample < -32768:
             sample = -32768
         out.append(int(sample))
+    return out.tobytes()
+
+
+def output_format(device) -> QAudioFormat:
+    """扬声器能接受的格式：优先 16kHz 单声道，Mac 一般只认 44.1k/48k。"""
+    wanted = QAudioFormat()
+    wanted.setSampleRate(VOICE_RATE)
+    wanted.setChannelCount(1)
+    wanted.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+    if device.isFormatSupported(wanted):
+        return wanted
+    preferred = device.preferredFormat()
+    if preferred.sampleRate() > 0 and preferred.channelCount() > 0:
+        return preferred
+    for rate in (48000, 44100):
+        for channels in (2, 1):
+            for sample in (QAudioFormat.SampleFormat.Float, QAudioFormat.SampleFormat.Int16):
+                fmt = QAudioFormat()
+                fmt.setSampleRate(rate)
+                fmt.setChannelCount(channels)
+                fmt.setSampleFormat(sample)
+                if device.isFormatSupported(fmt):
+                    return fmt
+    return wanted
+
+
+def from_voice_pcm(pcm: bytes, fmt: QAudioFormat) -> bytes:
+    """把 16kHz 单声道 16 位的声音转成扬声器的格式。"""
+    if not pcm:
+        return b""
+    usable = len(pcm) - (len(pcm) % 2)
+    values = array.array("h")
+    values.frombytes(pcm[:usable])
+    if sys.byteorder != "little":
+        values.byteswap()
+    rate = fmt.sampleRate() or VOICE_RATE
+    channels = max(1, fmt.channelCount())
+    sample_format = fmt.sampleFormat()
+    if (
+        rate == VOICE_RATE
+        and channels == 1
+        and sample_format == QAudioFormat.SampleFormat.Int16
+    ):
+        return pcm[:usable]
+    samples = list(values)
+    if rate != VOICE_RATE:
+        samples = _resample(samples, VOICE_RATE, rate)
+    if sample_format == QAudioFormat.SampleFormat.Float:
+        out = array.array("f")
+        for sample in samples:
+            value = sample / 32768.0
+            for _ in range(channels):
+                out.append(value)
+    elif sample_format == QAudioFormat.SampleFormat.Int32:
+        out = array.array("i")
+        for sample in samples:
+            value = int(sample) * 65536
+            for _ in range(channels):
+                out.append(value)
+    elif sample_format == QAudioFormat.SampleFormat.UInt8:
+        return bytes(
+            max(0, min(255, (int(sample) >> 8) + 128))
+            for sample in samples
+            for _ in range(channels)
+        )
+    else:
+        out = array.array("h")
+        for sample in samples:
+            for _ in range(channels):
+                out.append(int(sample))
+    if sys.byteorder != "little":
+        out.byteswap()
     return out.tobytes()
 
 

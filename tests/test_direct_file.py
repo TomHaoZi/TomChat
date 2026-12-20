@@ -83,6 +83,81 @@ async def _full_chunks() -> None:
     assert time.monotonic() - started < 2.0
 
 
+def test_direct_udp_moves_big_file_fast() -> None:
+    asyncio.run(_big_file(loss=0.0, size_mb=12, limit=4.0))
+
+
+def test_direct_udp_survives_packet_loss() -> None:
+    asyncio.run(_big_file(loss=0.05, size_mb=3, limit=4.0))
+
+
+def test_direct_udp_survives_heavy_loss() -> None:
+    asyncio.run(_big_file(loss=0.15, size_mb=2, limit=10.0))
+
+
+async def _big_file(loss: float, size_mb: int, limit: float) -> None:
+    import os
+    import random
+    import socket
+    import time
+
+    key = b"k" * 32
+    file_id = b"g" * 16
+    piece = 48 * 1024
+    count = size_mb * 1024 * 1024 // piece
+    chunks = [os.urandom(piece) for _ in range(count)]
+    offer = DirectFileOffer(file_id, key, len(chunks), lambda index: chunks[index])
+    await offer.start()
+    info = offer.info()
+    info["tcp"] = []
+    proxy_task = None
+    if loss:
+        proxy = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        proxy.bind(("127.0.0.1", 0))
+        proxy.setblocking(False)
+        sender_addr = ("127.0.0.1", offer.udp_port)
+        rng = random.Random(7)
+
+        async def relay() -> None:
+            receiver_addr = None
+            while True:
+                try:
+                    data, addr = proxy.recvfrom(4096)
+                except BlockingIOError:
+                    await asyncio.sleep(0.0005)
+                    continue
+                except OSError:
+                    return
+                if rng.random() < loss:
+                    continue
+                if addr == sender_addr:
+                    if receiver_addr is not None:
+                        proxy.sendto(data, receiver_addr)
+                else:
+                    receiver_addr = addr
+                    proxy.sendto(data, sender_addr)
+
+        proxy_task = asyncio.create_task(relay())
+        info["udp"] = [f"127.0.0.1:{proxy.getsockname()[1]}"]
+    got: dict[int, bytes] = {}
+
+    async def write(index: int, blob: bytes) -> None:
+        got[index] = blob
+
+    waiter = asyncio.create_task(offer.wait_for(1, grace=4.0))
+    started = time.monotonic()
+    await receive_direct(info, file_id, key, len(chunks), write)
+    elapsed = time.monotonic() - started
+    assert await waiter
+    await offer.close()
+    if proxy_task is not None:
+        proxy_task.cancel()
+        proxy.close()
+    assert len(got) == len(chunks)
+    assert all(got[index] == chunks[index] for index in range(len(chunks)))
+    assert elapsed < limit, elapsed
+
+
 def test_direct_file_waits_for_slow_receiver() -> None:
     asyncio.run(_slow_receiver())
 

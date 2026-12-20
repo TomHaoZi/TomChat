@@ -15,24 +15,32 @@ import os
 import socket
 import struct
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 
 from src.direct_call import local_ipv4, parse_candidate, parse_stun_mapped, stun_request, STUN_SERVERS
 
 FILE_MAGIC = b"ECF1"
 PUNCH_MAGIC = b"EFP1"
-DATA_MAGIC = b"EFD2"
-ACK_MAGIC = b"EFA1"
+DATA_MAGIC = b"EFD3"
+STATUS_MAGIC = b"EFS2"
 HELLO_MAGIC = b"EFH1"
 TOKEN_LEN = 16
-CONNECT_WAIT = 2.5
-STALL_WAIT = 30.0
-UDP_WAIT = 2.0
+# 对方的地址要经服务器转一圈才到，隧道慢的时候一两秒不够。
+CONNECT_WAIT = 6.0
+STALL_WAIT = 15.0
+UDP_WAIT = 6.0
 TCP_WAIT = 0.35
-FRAG_PAYLOAD = 1000
-FRAG_WINDOW = 48
+# 1200 字节的分片加上头仍小于 1280，走 VPN、PPPoE 也不会被拆包丢掉。
+FRAG_PAYLOAD = 1200
 CHUNK_LIMIT = 8 * 1024 * 1024 + 64
-DATA_HEADER = 4 + 16 + 8
+DATA_HEADER = 4 + 16 + 4 + 2 + 2 + 4
+STATUS_HEADER = 4 + 16 + 4 + 4 + 4 + 2
+STATUS_BUDGET = 1200
+START_RATE = 4 * 1024 * 1024
+MIN_RATE = 256 * 1024
+MAX_RATE = 400 * 1024 * 1024
+MAX_WINDOW_BYTES = 32 * 1024 * 1024
 
 ChunkReader = Callable[[int], bytes]
 ChunkWriter = Callable[[int, bytes], Awaitable[None] | None]
@@ -118,6 +126,466 @@ def _fragments(blob: bytes) -> list[bytes]:
     return [blob[offset : offset + FRAG_PAYLOAD] for offset in range(0, len(blob), FRAG_PAYLOAD)]
 
 
+def _now_ms() -> int:
+    return int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+
+def pack_status(
+    file_id: bytes,
+    base: int,
+    highest: int,
+    echo: int,
+    entries: list[tuple[int, int, bytes]],
+) -> bytes:
+    """收方的回执：base 之前全收齐；之后列出已收齐（count=0）或收了一部分的分片位图。"""
+    body = bytearray()
+    used = 0
+    for index, count, bitmap in entries:
+        item = struct.pack("!IH", index, count) + (bitmap if count else b"")
+        if STATUS_HEADER + len(body) + len(item) > STATUS_BUDGET:
+            break
+        body += item
+        used += 1
+    return (
+        STATUS_MAGIC
+        + file_id
+        + struct.pack("!IIIH", base, highest, echo, used)
+        + bytes(body)
+    )
+
+
+def unpack_status(data: bytes, file_id: bytes):
+    if not data.startswith(STATUS_MAGIC) or len(data) < STATUS_HEADER or data[4:20] != file_id:
+        return None
+    base, highest, echo, count = struct.unpack("!IIIH", data[20:STATUS_HEADER])
+    pos = STATUS_HEADER
+    entries: list[tuple[int, int, bytes]] = []
+    for _ in range(count):
+        if pos + 6 > len(data):
+            return None
+        index, frags = struct.unpack("!IH", data[pos : pos + 6])
+        pos += 6
+        size = (frags + 7) // 8 if frags else 0
+        if pos + size > len(data):
+            return None
+        entries.append((index, frags, data[pos : pos + size]))
+        pos += size
+    return base, highest, echo, entries
+
+
+def _bitmap(have: dict[int, bytes], count: int) -> bytes:
+    bits = bytearray((count + 7) // 8)
+    for frag in have:
+        if 0 <= frag < count:
+            bits[frag >> 3] |= 1 << (frag & 7)
+    return bytes(bits)
+
+
+def _bit(bitmap: bytes, frag: int) -> bool:
+    byte = frag >> 3
+    return byte < len(bitmap) and bool(bitmap[byte] & (1 << (frag & 7)))
+
+
+class _Outgoing:
+    __slots__ = ("parts", "acked", "last_sent", "waiting", "size")
+
+    def __init__(self, parts: list[bytes]) -> None:
+        self.parts = parts
+        self.acked: set[int] = set()
+        self.last_sent = 0.0
+        self.waiting = 0
+        self.size = sum(len(part) for part in parts)
+
+    @property
+    def queued(self) -> bool:
+        return self.waiting > 0
+
+
+class UdpSender:
+    """按分片确认、按速率发包的 UDP 发送端。
+
+    收方每十几毫秒回一个位图，发方只补发真正缺的分片；
+    没丢包就逐步提速，丢包就降速，不会把对方的网络灌爆。
+    """
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        peer: tuple[str, int],
+        file_id: bytes,
+        chunks: int,
+        read_chunk: ChunkReader,
+        on_progress: Callable[[], None] | None = None,
+    ) -> None:
+        self.sock = sock
+        self.peer = peer
+        self.file_id = file_id
+        self.chunks = chunks
+        self.read_chunk = read_chunk
+        self.on_progress = on_progress
+        self.done: set[int] = set()
+        self.base = 0
+        self.next_new = 0
+        self.inflight: dict[int, _Outgoing] = {}
+        self.queue: deque[tuple[int, int]] = deque()
+        self.rate = float(START_RATE)
+        self.tokens = 0.0
+        self.srtt = 0.08
+        self.last_status = time.monotonic()
+        self.last_progress = time.monotonic()
+        self.inflight_bytes = 0
+        # 按实际送达速率定速：随机丢包不降速，只有送达跟不上发送才收。
+        self.startup = True
+        self.flat_rounds = 0
+        self.round_start = time.monotonic()
+        self.round_acked = 0
+        self.round_sent = 0
+        self.round_resent = 0
+        self.samples: deque[tuple[float, float]] = deque()
+        self.best = 0.0
+        self.last_probe = 0.0
+
+    def _window_bytes(self) -> int:
+        wanted = int(self.rate * max(self.srtt, 0.02) * 2.5)
+        return max(512 * 1024, min(MAX_WINDOW_BYTES, wanted))
+
+    async def _load_more(self) -> None:
+        while self.next_new < self.chunks and self.inflight_bytes < self._window_bytes():
+            index = self.next_new
+            self.next_new += 1
+            if index in self.done:
+                continue
+            blob = await asyncio.to_thread(self.read_chunk, index)
+            item = _Outgoing(_fragments(blob))
+            self.inflight[index] = item
+            self.inflight_bytes += item.size
+            self._enqueue(index, range(len(item.parts)))
+
+    def _enqueue(self, index: int, frags) -> None:
+        item = self.inflight.get(index)
+        if item is None:
+            return
+        resend = item.last_sent > 0
+        for frag in frags:
+            if frag not in item.acked:
+                self.queue.append((index, frag))
+                item.waiting += 1
+                if resend:
+                    self.round_resent += 1
+
+    def _finish_chunk(self, index: int) -> None:
+        if index in self.done:
+            return
+        self.done.add(index)
+        item = self.inflight.pop(index, None)
+        if item is not None:
+            self.inflight_bytes -= item.size
+            self.round_acked += item.size - sum(len(item.parts[f]) for f in item.acked)
+        while self.base in self.done:
+            self.base += 1
+        self.last_progress = time.monotonic()
+        if self.on_progress is not None:
+            self.on_progress()
+
+    def _end_round(self, now: float) -> None:
+        span = now - self.round_start
+        if span < max(self.srtt, 0.03):
+            return
+        delivered = self.round_acked / span
+        self.samples.append((now, delivered))
+        while self.samples and now - self.samples[0][0] > 2.0:
+            self.samples.popleft()
+        previous = self.best
+        self.best = max(rate for _t, rate in self.samples)
+        if self.startup:
+            if self.best > previous * 1.25:
+                self.flat_rounds = 0
+            else:
+                self.flat_rounds += 1
+                if self.flat_rounds >= 3:
+                    self.startup = False
+        gain = 2.0 if self.startup else 1.25
+        target = max(MIN_RATE, self.best * gain)
+        if self.startup:
+            target = max(target, self.rate * 1.5)
+        heavy = self.round_sent and self.round_resent > self.round_sent * 0.3
+        if heavy:
+            target = min(target, self.rate * 0.8)
+        self.rate = min(MAX_RATE, max(MIN_RATE, target))
+        self.round_start = now
+        self.round_acked = 0
+        self.round_sent = 0
+        self.round_resent = 0
+
+    def _on_status(self, status, now: float) -> None:
+        base, highest, echo, entries = status
+        self.last_status = now
+        sample = ((_now_ms() - echo) & 0xFFFFFFFF) / 1000.0
+        if 0 < sample < 5:
+            self.srtt = self.srtt * 0.85 + sample * 0.15
+        for index in [item for item in self.inflight if item < base]:
+            self._finish_chunk(index)
+        for index in range(self.base, min(base, self.chunks)):
+            self._finish_chunk(index)
+        last_listed = base - 1
+        listed: set[int] = set()
+        resend_after = self.srtt * 1.5 + 0.01
+        for index, count, bitmap in entries:
+            last_listed = max(last_listed, index)
+            listed.add(index)
+            if count == 0:
+                self._finish_chunk(index)
+                continue
+            item = self.inflight.get(index)
+            if item is None:
+                continue
+            for frag in range(min(count, len(item.parts))):
+                if frag not in item.acked and _bit(bitmap, frag):
+                    item.acked.add(frag)
+                    self.round_acked += len(item.parts[frag])
+            if not item.queued and now - item.last_sent > resend_after:
+                missing = [f for f in range(len(item.parts)) if f not in item.acked]
+                if missing:
+                    self._enqueue(index, missing)
+        horizon = min(last_listed, highest)
+        for index, item in self.inflight.items():
+            if index > horizon or index in listed or item.queued:
+                continue
+            if now - item.last_sent > resend_after:
+                self._enqueue(index, range(len(item.parts)))
+        self._end_round(now)
+
+    def _drain(self, now: float) -> None:
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(2048)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            if (addr[0], int(addr[1])) != self.peer:
+                continue
+            status = unpack_status(data, self.file_id)
+            if status is not None:
+                self._on_status(status, now)
+
+    def _timeouts(self, now: float) -> None:
+        limit = max(0.25, self.srtt * 4)
+        if now - self.last_status < limit or now - self.last_probe < limit:
+            return
+        self.last_probe = now
+        self.rate = max(MIN_RATE, self.rate * 0.5)
+        for index, item in self.inflight.items():
+            if not item.queued and now - item.last_sent > limit:
+                self._enqueue(index, range(len(item.parts)))
+                break
+
+    def _send(self, now: float, elapsed: float) -> int:
+        self.tokens = min(self.tokens + self.rate * elapsed, max(64 * 1024, self.rate * 0.004))
+        sent = 0
+        stamp = _now_ms()
+        while self.queue and self.tokens > 0:
+            index, frag = self.queue.popleft()
+            item = self.inflight.get(index)
+            if item is None:
+                continue
+            item.waiting = max(0, item.waiting - 1)
+            if frag in item.acked or frag >= len(item.parts):
+                continue
+            packet = (
+                DATA_MAGIC
+                + self.file_id
+                + struct.pack("!IHHI", index, frag, len(item.parts), stamp)
+                + item.parts[frag]
+            )
+            try:
+                self.sock.sendto(packet, self.peer)
+            except (BlockingIOError, InterruptedError):
+                self.queue.appendleft((index, frag))
+                item.waiting += 1
+                break
+            item.last_sent = now
+            self.tokens -= len(packet)
+            sent += 1
+        self.round_sent += sent
+        return sent
+
+    async def run(self) -> bool:
+        last = time.monotonic()
+        while len(self.done) < self.chunks:
+            now = time.monotonic()
+            if now - self.last_progress > STALL_WAIT:
+                return False
+            self._drain(now)
+            await self._load_more()
+            self._timeouts(now)
+            sent = self._send(now, now - last)
+            last = now
+            await asyncio.sleep(0 if sent else 0.001)
+        return True
+
+
+class UdpReceiver:
+    """收方：拼分片、回位图、按顺序交给写盘任务。"""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        peer: tuple[str, int],
+        file_id: bytes,
+        token: bytes,
+        chunks: int,
+        write_chunk: ChunkWriter,
+        take_other: Callable[[bytes], bool] | None = None,
+    ) -> None:
+        self.sock = sock
+        self.peer = peer
+        self.file_id = file_id
+        self.hello = HELLO_MAGIC + file_id + token
+        self.chunks = chunks
+        self.write_chunk = write_chunk
+        self.take_other = take_other
+        self.parts: dict[int, dict[int, bytes]] = {}
+        self.counts: dict[int, int] = {}
+        self.done: set[int] = set()
+        self.base = 0
+        self.highest = 0
+        self.echo = 0
+        self.dirty = False
+        self.last_status = 0.0
+        self.last_data = time.monotonic()
+        self.got_data = False
+        self.writes: asyncio.Queue = asyncio.Queue()
+        self.write_error: BaseException | None = None
+
+    async def _writer(self) -> None:
+        while True:
+            item = await self.writes.get()
+            if item is None:
+                return
+            index, blob = item
+            try:
+                result = self.write_chunk(index, blob)
+                if asyncio.iscoroutine(result):
+                    await result
+            except BaseException as exc:
+                self.write_error = exc
+                return
+
+    def accept(self, data: bytes) -> None:
+        if not data.startswith(DATA_MAGIC) or len(data) < DATA_HEADER or data[4:20] != self.file_id:
+            return
+        index, frag, count, stamp = struct.unpack("!IHHI", data[20:DATA_HEADER])
+        if index >= self.chunks or count < 1 or frag >= count:
+            return
+        self.got_data = True
+        self.last_data = time.monotonic()
+        self.echo = stamp
+        self.highest = max(self.highest, index)
+        self.dirty = True
+        if index < self.base or index in self.done:
+            return
+        piece = data[DATA_HEADER:]
+        if len(piece) > FRAG_PAYLOAD:
+            raise OSError("直连分片无效")
+        bucket = self.parts.setdefault(index, {})
+        bucket[frag] = piece
+        self.counts[index] = count
+        if len(bucket) < count:
+            return
+        blob = b"".join(bucket[item] for item in range(count))
+        if not blob or len(blob) > CHUNK_LIMIT:
+            raise OSError("直连分片无效")
+        self.parts.pop(index, None)
+        self.counts.pop(index, None)
+        self.done.add(index)
+        while self.base in self.done:
+            self.done.discard(self.base)
+            self.base += 1
+        self.writes.put_nowait((index, blob))
+
+    def status(self) -> bytes:
+        entries: list[tuple[int, int, bytes]] = []
+        for index in sorted(set(self.done) | set(self.parts)):
+            if index < self.base:
+                continue
+            if index in self.done:
+                entries.append((index, 0, b""))
+            else:
+                count = self.counts.get(index, 0)
+                entries.append((index, count, _bitmap(self.parts[index], count)))
+        return pack_status(self.file_id, self.base, self.highest, self.echo, entries)
+
+    def _send_status(self, now: float) -> None:
+        try:
+            self.sock.sendto(self.status(), self.peer)
+        except OSError:
+            pass
+        self.last_status = now
+        self.dirty = False
+
+    async def _linger(self) -> None:
+        """最后的回执可能丢了。收完后再守一会儿，发方补发就再回一次。"""
+        until = time.monotonic() + 0.4
+        while time.monotonic() < until:
+            answered = False
+            while True:
+                try:
+                    data, _addr = self.sock.recvfrom(DATA_HEADER + FRAG_PAYLOAD + 64)
+                except (BlockingIOError, InterruptedError, OSError):
+                    break
+                if data.startswith(DATA_MAGIC) and not answered:
+                    self._send_status(time.monotonic())
+                    answered = True
+            await asyncio.sleep(0.01)
+
+    async def run(self, first: bytes = b"") -> None:
+        writer = asyncio.create_task(self._writer())
+        try:
+            if first:
+                self.accept(first)
+            last_hello = 0.0
+            while self.base < self.chunks:
+                if self.write_error is not None:
+                    raise self.write_error
+                now = time.monotonic()
+                if now - self.last_data > STALL_WAIT:
+                    raise OSError("直连中断")
+                if not self.got_data and now - last_hello > 0.05:
+                    try:
+                        self.sock.sendto(self.hello, self.peer)
+                    except OSError:
+                        pass
+                    last_hello = now
+                drained = 0
+                while drained < 512:
+                    try:
+                        data, _addr = self.sock.recvfrom(DATA_HEADER + FRAG_PAYLOAD + 64)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except OSError:
+                        break
+                    drained += 1
+                    if self.take_other is not None and self.take_other(data):
+                        continue
+                    self.accept(data)
+                if (self.dirty and now - self.last_status > 0.01) or now - self.last_status > 0.05:
+                    self._send_status(now)
+                if drained == 0:
+                    await asyncio.sleep(0.001)
+                elif drained >= 512:
+                    await asyncio.sleep(0)
+            self._send_status(time.monotonic())
+            self.writes.put_nowait(None)
+            await self._linger()
+            await writer
+            if self.write_error is not None:
+                raise self.write_error
+        finally:
+            if not writer.done():
+                writer.cancel()
+
+
 class DirectFileOffer:
     """发送方同时听 TCP、并用 UDP 打洞。每个收件人各自拉完整份密文。"""
 
@@ -141,7 +609,6 @@ class DirectFileOffer:
         self.udp_port = 0
         self._progress_at = time.monotonic()
         self.on_mapped: Callable[[str], None] | None = None
-        self._cache: dict[int, bytes] = {}
 
     def info(self) -> dict:
         tcp = [f"{ip}:{self.tcp_port}" for ip in local_ipv4()] if self.tcp_port else []
@@ -256,7 +723,10 @@ class DirectFileOffer:
             if data.startswith(HELLO_MAGIC) and len(data) == 4 + 16 + TOKEN_LEN:
                 if data[4:20] == self.file_id and hmac.compare_digest(data[20:], self.token):
                     self._udp_peer = (addr[0], int(addr[1]))
+                    self._serving_udp = True
+                    self.active += 1
                     asyncio.get_running_loop().create_task(self._serve_udp(self._udp_peer))
+                    return
         self._punch()
 
     async def _on_tcp(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -294,89 +764,26 @@ class DirectFileOffer:
             except Exception:
                 pass
 
-    def _chunk(self, index: int) -> bytes:
-        cached = self._cache.get(index)
-        if cached is None:
-            cached = self.read_chunk(index)
-            self._cache[index] = cached
-        return cached
-
     async def _serve_udp(self, peer: tuple[str, int]) -> None:
         sock = self._udp
-        if sock is None or self._closed:
-            return
-        self.active += 1
-        self._serving_udp = True
         try:
-            acked: set[int] = set()
-            pending = list(range(self.chunks))
-            offset = {index: 0 for index in pending}
-            cursor = 0
-            last_send = 0.0
-            last_ack = time.monotonic()
-            deadline = time.monotonic() + max(30.0, self.chunks * 0.2)
-            while pending and time.monotonic() < deadline and not self._closed:
-                before = len(acked)
-                self._collect_acks(acked)
-                if len(acked) != before:
-                    last_ack = time.monotonic()
-                pending = [index for index in pending if index not in acked]
-                if not pending:
-                    break
-                now = time.monotonic()
-                if now - last_ack >= 0.08:
-                    for index in pending:
-                        offset[index] = 0
-                    last_ack = now
-                if now - last_send >= 0.002:
-                    sent = 0
-                    idle = 0
-                    while sent < FRAG_WINDOW and pending and idle < len(pending):
-                        index = pending[cursor % len(pending)]
-                        parts = _fragments(await asyncio.to_thread(self._chunk, index))
-                        frag = offset.get(index, 0)
-                        if frag >= len(parts):
-                            cursor += 1
-                            idle += 1
-                            continue
-                        idle = 0
-                        piece = parts[frag]
-                        packet = (
-                            DATA_MAGIC
-                            + self.file_id
-                            + struct.pack("!IHH", index, frag, len(parts))
-                            + piece
-                        )
-                        try:
-                            sock.sendto(packet, peer)
-                        except OSError:
-                            return
-                        offset[index] = frag + 1
-                        sent += 1
-                        self._progress_at = time.monotonic()
-                    last_send = now
-                await asyncio.sleep(0.001)
-            if not pending:
+            if sock is None or self._closed:
+                return
+
+            def progressed() -> None:
+                self._progress_at = time.monotonic()
+
+            sender = UdpSender(sock, peer, self.file_id, self.chunks, self.read_chunk, progressed)
+            try:
+                ok = await sender.run()
+            except OSError:
+                ok = False
+            if ok:
                 self.completed += 1
         finally:
             self._serving_udp = False
             self.active = max(0, self.active - 1)
             self._udp_peer = None
-
-    def _collect_acks(self, acked: set[int]) -> None:
-        sock = self._udp
-        if sock is None:
-            return
-        while True:
-            try:
-                data, _addr = sock.recvfrom(2048)
-            except BlockingIOError:
-                return
-            except OSError:
-                return
-            if data.startswith(ACK_MAGIC) and len(data) == 4 + 16 + 4 and data[4:20] == self.file_id:
-                acked.add(struct.unpack("!I", data[20:24])[0])
-                self._progress_at = time.monotonic()
 
 
 class DirectFilePull:
@@ -519,60 +926,16 @@ class DirectFilePull:
         sock = self.sock
         if sock is None:
             raise OSError("直连没有打通")
-        hello = HELLO_MAGIC + self.file_id + self.token
-        parts: dict[int, dict[int, bytes]] = {}
-        need: dict[int, int] = {}
-        done: set[int] = set()
-        end = time.monotonic() + max(30.0, self.chunks * 0.2)
-        pending_first = first
-
-        async def accept(data: bytes) -> None:
-            if not data.startswith(DATA_MAGIC) or data[4:20] != self.file_id or len(data) < DATA_HEADER:
-                return
-            index, frag, count = struct.unpack("!IHH", data[20:28])
-            if index >= self.chunks or count < 1 or frag >= count or index in done:
-                if index < self.chunks and index in done:
-                    sock.sendto(ACK_MAGIC + self.file_id + struct.pack("!I", index), peer)
-                return
-            piece = data[DATA_HEADER:]
-            if len(piece) > FRAG_PAYLOAD:
-                raise OSError("直连分片无效")
-            bucket = parts.setdefault(index, {})
-            bucket[frag] = piece
-            need[index] = count
-            if len(bucket) < count:
-                return
-            blob = b"".join(bucket[item] for item in range(count))
-            if not blob or len(blob) > CHUNK_LIMIT:
-                raise OSError("直连分片无效")
-            result = self.write_chunk(index, blob)
-            if asyncio.iscoroutine(result):
-                await result
-            done.add(index)
-            parts.pop(index, None)
-            sock.sendto(ACK_MAGIC + self.file_id + struct.pack("!I", index), peer)
-
-        if pending_first:
-            await accept(pending_first)
-        while len(done) < self.chunks and time.monotonic() < end:
-            try:
-                sock.sendto(hello, peer)
-            except OSError:
-                pass
-            drained = 0
-            while drained < 64:
-                try:
-                    data, _addr = sock.recvfrom(DATA_HEADER + FRAG_PAYLOAD + 32)
-                except BlockingIOError:
-                    break
-                drained += 1
-                if self._take_stun(data):
-                    continue
-                await accept(data)
-            if drained == 0:
-                await asyncio.sleep(0.001)
-        if len(done) != self.chunks:
-            raise OSError("直连文件不完整")
+        receiver = UdpReceiver(
+            sock,
+            peer,
+            self.file_id,
+            self.token,
+            self.chunks,
+            self.write_chunk,
+            take_other=self._take_stun,
+        )
+        await receiver.run(first)
 
 
 async def receive_direct(
