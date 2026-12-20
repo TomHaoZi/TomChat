@@ -6,25 +6,38 @@ import QtQuick.Layouts
 Rectangle {
     id: root
     required property QtObject chat
+    signal selectedEntry()
     signal newGroup()
     signal newChat()
     signal addFriend()
     color: Theme.listBg
+    property var drafts: ({})
+
+    function focusSearch() { search.activate() }
+    function choose(key) {
+        if (!key.startsWith("wait:") && !key.startsWith("find:")) {
+            search.clear()
+            root.selectedEntry()
+        }
+        root.chat.openConversation(key)
+    }
+    onVisibleChanged: if (!visible) search.clear()
 
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        Item {
+        Rectangle {
+            color: Theme.listHeader
             Layout.fillWidth: true
-            Layout.preferredHeight: Qt.platform.os === "osx" ? 64 : 58
+            Layout.preferredHeight: Theme.headerHeight
             RowLayout {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.leftMargin: 12
                 anchors.rightMargin: 12
-                anchors.bottomMargin: 12
+                anchors.bottomMargin: 13
                 spacing: 8
                 SearchBox {
                     id: search
@@ -32,7 +45,7 @@ Rectangle {
                     onEdited: (text) => root.chat.search(text)
                     onAccepted: {
                         if (list.count > 0)
-                            root.chat.openConversation(root.chat.conversationModel.get(0).key)
+                            root.choose(root.chat.conversationModel.get(0).key)
                     }
                 }
                 AbstractButton {
@@ -45,7 +58,7 @@ Rectangle {
                         color: plus.pressed ? Theme.press : (plus.hovered ? Theme.listSelected : Theme.searchBg)
                     }
                     contentItem: Item {
-                        Icon { anchors.centerIn: parent; name: "plus"; size: 14; color: Theme.iconGray }
+                        Icon { anchors.centerIn: parent; name: "plus"; size: 19; color: Theme.iconGray }
                     }
                     onClicked: plusMenu.popup(plus, 0, plus.height + 4)
                     Accessible.name: "发起群聊或添加朋友"
@@ -122,6 +135,8 @@ Rectangle {
             reuseItems: true
             ScrollBar.vertical: WxScrollBar {}
             delegate: ConversationRow {}
+            move: Transition { NumberAnimation { property: "y"; duration: Theme.slide; easing.type: Easing.OutCubic } }
+            moveDisplaced: Transition { NumberAnimation { property: "y"; duration: Theme.slide; easing.type: Easing.OutCubic } }
 
             Text {
                 anchors.centerIn: parent
@@ -138,7 +153,7 @@ Rectangle {
         anchors.right: parent.right
         width: 1
         height: parent.height
-        color: Theme.line
+        color: Theme.listDivider
     }
 
     WxMenu {
@@ -156,9 +171,17 @@ Rectangle {
         property int unread: 0
         WxMenuItem { text: rowMenu.pinned ? "取消置顶" : "置顶"; onTriggered: root.chat.togglePin(rowMenu.key) }
         WxMenuItem { text: rowMenu.muted ? "开启新消息提醒" : "消息免打扰"; onTriggered: root.chat.toggleMute(rowMenu.key) }
-        WxMenuItem { text: "标为已读"; enabled: rowMenu.unread > 0; onTriggered: root.chat.markRead(rowMenu.key) }
+        WxMenuItem {
+            text: rowMenu.unread > 0 ? "标为已读" : "标为未读"
+            onTriggered: rowMenu.unread > 0 ? root.chat.markRead(rowMenu.key) : root.chat.markUnread(rowMenu.key)
+        }
+        WxMenuItem { text: "全部标为已读"; onTriggered: root.chat.markAllRead() }
         MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.line } }
-        WxMenuItem { text: "不显示该聊天"; onTriggered: root.chat.hideConversation(rowMenu.key) }
+        WxMenuItem {
+            text: "不显示该聊天"
+            enabled: !root.chat.searching && (rowMenu.key.startsWith("dm:") || rowMenu.key.startsWith("group:"))
+            onTriggered: root.chat.hideConversation(rowMenu.key)
+        }
     }
 
     component ConversationRow: Rectangle {
@@ -179,16 +202,19 @@ Rectangle {
         required property string avatarImage
         readonly property bool selected: root.chat.currentConv === key
         width: ListView.view.width
-        height: 64
+        height: 66
+        readonly property string draft: !selected && !root.chat.searching && root.drafts[row.key]
+            ? (row.secret ? "私密聊天" : root.drafts[row.key]) : ""
+        Behavior on color { ColorAnimation { duration: Theme.quick } }
         color: selected ? Theme.listSelected : (hover.hovered ? Theme.listHover : (pinned ? Theme.listPinned : "transparent"))
 
         Accessible.role: Accessible.ListItem
         Accessible.name: row.title
-        Accessible.onPressAction: root.chat.openConversation(row.key)
+        Accessible.onPressAction: root.choose(row.key)
         HoverHandler { id: hover }
         TapHandler {
             acceptedButtons: Qt.LeftButton
-            onTapped: root.chat.openConversation(row.key)
+            onTapped: root.choose(row.key)
         }
         TapHandler {
             acceptedButtons: Qt.RightButton
@@ -225,11 +251,12 @@ Rectangle {
             anchors.left: face.right
             anchors.leftMargin: 10
             anchors.right: time.left
-            anchors.rightMargin: 6
-            y: row.preview === "" ? (row.height - height) / 2 : 13
+            anchors.rightMargin: row.secret ? 20 : 6
+            y: !row.preview && !row.draft ? (row.height - height) / 2 : 12
             text: row.title
             color: Theme.text
-            font.pixelSize: 14
+            font.pixelSize: 15
+            textFormat: Text.PlainText
             elide: Text.ElideRight
         }
         Icon {
@@ -250,13 +277,22 @@ Rectangle {
             font.pixelSize: 11
         }
         Text {
+            id: draftTag
             anchors.left: name.left
+            y: 36
+            visible: row.draft !== ""
+            text: "[草稿] "
+            font.pixelSize: 13
+            color: Theme.red
+        }
+        Text {
+            anchors.left: draftTag.visible ? draftTag.right : name.left
             anchors.right: muteIcon.visible ? muteIcon.left : parent.right
             anchors.rightMargin: muteIcon.visible ? 4 : 12
-            y: 37
-            text: (row.muted && row.unread > 0 ? "[" + row.unread + "条] " : "") + row.preview
+            y: 36
+            text: row.draft || (row.muted && row.unread > 0 ? "[" + row.unread + "条] " : "") + row.preview
             color: row.preview === "对方正在输入…" ? Theme.green : Theme.text2
-            font.pixelSize: 12
+            font.pixelSize: 13
             elide: Text.ElideRight
             maximumLineCount: 1
             textFormat: Text.PlainText

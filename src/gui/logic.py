@@ -43,6 +43,7 @@ class ChatItem:
     key: str = ""
     attachment: dict | None = None
     progress: float = -1.0
+    history_id: int = 0
 
 
 def security_hint(text: str) -> str | None:

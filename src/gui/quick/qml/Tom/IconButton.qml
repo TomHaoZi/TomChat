@@ -14,6 +14,8 @@ AbstractButton {
     implicitWidth: 32
     implicitHeight: 32
     hoverEnabled: true
+    scale: pressed ? 0.91 : 1
+    Behavior on scale { NumberAnimation { duration: Theme.quick; easing.type: Easing.OutCubic } }
     focusPolicy: Qt.NoFocus
 
     background: Rectangle {

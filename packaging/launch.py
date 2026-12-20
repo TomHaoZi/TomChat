@@ -13,6 +13,8 @@ def _quick_loads() -> bool:
     import os
 
     os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
+    from PySide6.QtCore import QEvent
+    from PySide6.QtQml import QQmlEngine, QQmlExpression
     from PySide6.QtWidgets import QApplication
 
     from src.gui.quick.app import AppBridge, build_engine
@@ -22,9 +24,19 @@ def _quick_loads() -> bool:
     images = TomImages()
     bridge = AppBridge(images)
     engine = build_engine(app, bridge, images)
-    ok = bool(engine.rootObjects())
-    del engine
-    return ok
+    try:
+        if not engine.rootObjects():
+            return False
+        root = engine.rootObjects()[0]
+        probe = QQmlExpression(QQmlEngine.contextForObject(root), root, "Theme.layout.reduceMotion")
+        value, undefined = probe.evaluate()
+        if probe.hasError() or undefined or not isinstance(value, bool):
+            raise RuntimeError(f"QtCore.Settings 不可用：{probe.error().toString()}")
+        return True
+    finally:
+        # QML 绑定销毁之前，必须保持 app 上下文对象有效。
+        engine.deleteLater()
+        app.sendPostedEvents(engine, QEvent.DeferredDelete)
 
 
 def _bundled_modules() -> list[str]:

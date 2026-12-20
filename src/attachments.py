@@ -305,6 +305,41 @@ def seal_path(
     )
 
 
+def reseal_cache(source: FileMeta, cache_dir: Path, cipher_root: Path) -> FileMeta:
+    """转发时只在内存中解开分片，旧缓存的分片也重新按当前大小切分。"""
+    target = new_file_meta(source.size, source.name, source.mime)
+    folder = cipher_root / target.file_id.hex()
+    folder.mkdir(parents=True)
+    digest = hashlib.sha256()
+    try:
+        pack = CipherPack(folder, target)
+        try:
+            pending = b""
+            index = 0
+            for i in range(source.chunks):
+                piece = decrypt_chunk(source, i, read_cipher_chunk(cache_dir, source, i))
+                digest.update(piece)
+                block = pending + piece
+                offset = 0
+                while index < target.chunks:
+                    end = offset + plaintext_len(target.size, target.chunks, index)
+                    if end > len(block):
+                        break
+                    pack.write(index, encrypt_chunk(target, index, block[offset:end]))
+                    offset = end
+                    index += 1
+                pending = block[offset:]
+            if pending or index != target.chunks or digest.digest() != source.sha256:
+                raise AttachmentError("摘要不一致")
+            target.sha256 = source.sha256
+            return target
+        finally:
+            pack.close()
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
 def cache_rel(file_id: bytes) -> str:
     return f"cache/{file_id.hex()}"
 

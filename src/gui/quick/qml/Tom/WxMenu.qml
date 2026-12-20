@@ -13,6 +13,6 @@ Menu {
         border.color: Theme.lineStrong
         border.width: 1
     }
-    enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 90 } }
-    exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 70 } }
+    enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.quick } }
+    exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.quick } }
 }

@@ -57,6 +57,8 @@ from src.attachments import (
     attachment_root,
     attachment_view,
     CipherPack,
+    FileMeta,
+    reseal_cache,
     cipher_len,
     clear_playback_files,
     decrypt_chunk,
@@ -208,6 +210,7 @@ class Incoming:
     attachment: dict[str, Any] | None = None
     local_id: str | None = None
     conv: str | None = None
+    history_id: int = 0
 
 
 @dataclass
@@ -946,7 +949,7 @@ class ChatEngine:
         peer: str | None = None,
         group: str | None = None,
         conv: str | None = None,
-    ) -> None:
+    ) -> int:
         """发送一条聊天正文。群消息按成员扇出，每人一封双棘轮信封。
 
         对每个其他成员调用一次 `_send_one`，走已经建立的那一对双棘轮。
@@ -970,7 +973,7 @@ class ChatEngine:
             if not others:
                 raise ProtocolError("群里没有其他成员")
             gstate = state.state_hash().hex()
-            self.store.add_history(f"group:{group}", self.username, text)
+            history_id = self.store.add_history(f"group:{group}", self.username, text)
             delivered = 0
             try:
                 for other in others:
@@ -985,7 +988,7 @@ class ChatEngine:
                     f"群消息仅送达 {delivered}/{len(others)} 人，可稍后重试",
                 )
                 raise
-            return
+            return history_id
         dest = peer or self.current_peer
         thread: str | None = None
         thread_title: str | None = None
@@ -1004,7 +1007,7 @@ class ChatEngine:
             thread=thread,
             thread_title=str(thread_title) if thread_title else None,
         )
-        self.store.add_history(conv_key, self.username, text)
+        return self.store.add_history(conv_key, self.username, text)
 
     def call_view(self) -> dict[str, Any]:
         session = self._call
@@ -1121,8 +1124,8 @@ class ChatEngine:
 
     def _write_call_note(self, peer: str, text: str) -> None:
         conv = self._call_history_conv(peer)
-        self.store.add_history(conv, "系统", text)
-        self.inbox.put_nowait(Incoming("系统", text, None, "call_note", conv=conv))
+        history_id = self.store.add_history(conv, "系统", text)
+        self.inbox.put_nowait(Incoming("系统", text, None, "call_note", conv=conv, history_id=history_id))
 
     def _stop_call_tasks(self) -> None:
         current = asyncio.current_task()
@@ -1606,6 +1609,8 @@ class ChatEngine:
         mime: str | None = None,
         voice: dict | None = None,
         until_offered: bool = False,
+        cached_media: FileMeta | None = None,
+        expected_digest: str | None = None,
     ) -> str:
         """服务器只转发加密信令。每个收件人独立直连、确认和重试。"""
         if not isinstance(caption, str) or len(caption) > 2000:
@@ -1652,6 +1657,8 @@ class ChatEngine:
                 mime=mime,
                 save_allowed=self._media_save_allowed(conv_key, mime or ""),
                 voice=voice,
+                cached_media=cached_media,
+                expected_digest=expected_digest,
             )
             record["gstate"] = gstate
             record["thread"] = thread
@@ -1670,7 +1677,7 @@ class ChatEngine:
         record["history"] = self._file_history_body(record)
         self.store.save_message_status(local_id, conv_key, record["history"], "sending")
         if not record.get("logged"):
-            self.store.add_history(conv_key, self.username, record["history"])
+            record["history_id"] = self.store.add_history(conv_key, self.username, record["history"])
             record["logged"] = True
         done = record.setdefault("received_by", [])
         pending = [name for name in recipients if name not in done]
@@ -1885,13 +1892,21 @@ class ChatEngine:
         mime: str | None,
         save_allowed: bool = True,
         voice: dict | None = None,
+        cached_media: FileMeta | None = None,
+        expected_digest: str | None = None,
     ) -> dict[str, Any]:
         del save_allowed
         root = attachment_root(self.store.path)
         sealed = False
         media = False
         voice_meta = None
-        if data is None:
+        if cached_media is not None:
+            if media_kind(cached_media.mime) not in {"image", "video"}:
+                raise ProtocolError("不是可转发的图片或视频")
+            meta = reseal_cache(cached_media, self._media_folder(cached_media), root / "cipher")
+            rel = f"cipher/{meta.file_id.hex()}"
+            sealed = media = True
+        elif data is None:
             if not path:
                 raise ProtocolError("没有要发送的文件")
             file_path = Path(path)
@@ -1953,6 +1968,13 @@ class ChatEngine:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(payload)
                 meta.sha256 = hashlib.sha256(payload).digest()
+        # 校验本次实际发送的副本，避免预检后源文件被替换。
+        if expected_digest is not None and meta.sha256.hex() != expected_digest:
+            if sealed:
+                shutil.rmtree(root / rel, ignore_errors=True)
+            else:
+                (root / rel).unlink(missing_ok=True)
+            raise ValueError("文件已移除或内容已改变，无法转发")
         return {
             "local_id": local_id,
             "conv": conv,
@@ -2199,8 +2221,8 @@ class ChatEngine:
             self._queue_incoming_file(record)
             return
         who = "系统" if verified_kind == "group_meta" else sender
-        self.store.add_history(conv, who, text)
-        await self.inbox.put(Incoming(who, text, group, verified_kind, conv=conv))
+        history_id = self.store.add_history(conv, who, text)
+        await self.inbox.put(Incoming(who, text, group, verified_kind, conv=conv, history_id=history_id))
 
     def _fail(self, sender: str, group: str | None, phrase: str) -> None:
         self.last_error = phrase
@@ -2359,7 +2381,7 @@ class ChatEngine:
             )
         fresh = not record.get("logged")
         if fresh:
-            self.store.add_history(conv, str(record["sender"]), body)
+            record["history_id"] = self.store.add_history(conv, str(record["sender"]), body)
             record["logged"] = True
             record["history"] = body
             self.store.save_incoming_file(blob_id, record)
@@ -2394,6 +2416,7 @@ class ChatEngine:
                     local_id=local_id,
                     attachment=view,
                     conv=conv,
+                    history_id=record.get("history_id", 0),
                 )
             )
 

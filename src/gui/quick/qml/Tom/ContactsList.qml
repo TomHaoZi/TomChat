@@ -6,30 +6,39 @@ import QtQuick.Layouts
 Rectangle {
     id: root
     required property QtObject chat
+    signal selectedEntry()
     signal newGroup()
     color: Theme.listBg
 
+    function choose(key) {
+        root.chat.pickContact(key)
+        root.selectedEntry()
+    }
+
     function focusSearch() {
-        search.forceActiveFocus()
+        search.activate()
     }
 
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        Item {
+        Rectangle {
+            color: Theme.listHeader
             Layout.fillWidth: true
-            Layout.preferredHeight: Qt.platform.os === "osx" ? 64 : 58
+            Layout.preferredHeight: Theme.headerHeight
             RowLayout {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.leftMargin: 12
                 anchors.rightMargin: 12
-                anchors.bottomMargin: 12
+                anchors.bottomMargin: 13
                 spacing: 8
                 SearchBox {
                     id: search
+                    objectName: "contactSearch"
+                    onAccepted: root.choose("new")
                     Layout.fillWidth: true
                     placeholder: "搜索 / 添加朋友"
                     onEdited: (text) => {
@@ -50,9 +59,11 @@ Rectangle {
                     contentItem: Item {
                         Icon { anchors.centerIn: parent; name: "user-add"; size: 15; color: Theme.iconGray }
                     }
+                    objectName: "addContact"
+                    Accessible.name: "添加朋友"
                     onClicked: {
                         root.chat.pickContact("new")
-                        search.forceActiveFocus()
+                        search.activate()
                     }
                     WxTip { shown: parent.hovered; text: "添加朋友"; y: parent.height + 6 }
                 }
@@ -101,9 +112,9 @@ Rectangle {
                         color: selected ? Theme.listSelected : (hover.hovered ? Theme.listHover : "transparent")
                         Accessible.role: Accessible.ListItem
                         Accessible.name: modelData.title
-                        Accessible.onPressAction: root.chat.pickContact(modelData.key)
+                        Accessible.onPressAction: root.choose(modelData.key)
                         HoverHandler { id: hover }
-                        TapHandler { onTapped: root.chat.pickContact(modelData.key) }
+                        TapHandler { onTapped: root.choose(modelData.key) }
                         TapHandler {
                             acceptedButtons: Qt.LeftButton
                             onDoubleTapped: {
@@ -157,7 +168,7 @@ Rectangle {
         anchors.right: parent.right
         width: 1
         height: parent.height
-        color: Theme.line
+        color: Theme.listDivider
     }
 
     component SectionTitle: Item {
@@ -187,14 +198,14 @@ Rectangle {
         color: root.chat.contactPick === key ? Theme.listSelected : (entryHover.hovered ? Theme.listHover : "transparent")
         Accessible.role: Accessible.ListItem
         Accessible.name: entry.title
-        Accessible.onPressAction: entry.key.startsWith("__") ? entry.activated() : root.chat.pickContact(entry.key)
+        Accessible.onPressAction: entry.key.startsWith("__") ? entry.activated() : root.choose(entry.key)
         HoverHandler { id: entryHover }
         TapHandler {
             onTapped: {
                 if (entry.key.startsWith("__"))
                     entry.activated()
                 else
-                    root.chat.pickContact(entry.key)
+                    root.choose(entry.key)
             }
         }
         Rectangle {

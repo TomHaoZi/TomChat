@@ -20,10 +20,13 @@ ChatPane 1.0 ChatPane.qml
 MessageDelegate 1.0 MessageDelegate.qml
 Composer 1.0 Composer.qml
 ChatInfo 1.0 ChatInfo.qml
+ChatHistory 1.0 ChatHistory.qml
 ContactsList 1.0 ContactsList.qml
 ContactPane 1.0 ContactPane.qml
 MomentsPage 1.0 MomentsPage.qml
 FilesPage 1.0 FilesPage.qml
+CategoryTabs 1.0 CategoryTabs.qml
+FavoritesPage 1.0 FavoritesPage.qml
 RoomsPage 1.0 RoomsPage.qml
 SettingsWindow 1.0 SettingsWindow.qml
 CallWindow 1.0 CallWindow.qml

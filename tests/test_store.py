@@ -36,6 +36,41 @@ def test_password_unlocks_ratchet_and_continues(tmp_path) -> None:
     store2.close()
 
 
+def test_hidden_history_survives_reopen_and_filters_search_and_preview(tmp_path) -> None:
+    path = tmp_path / "local.db"
+    store = ClientStore(path)
+    first = store.add_history("dm:bob", "bob", "重复内容")
+    second = store.add_history("dm:bob", "bob", "重复内容")
+    last = store.add_history("dm:bob", "bob", "不再显示")
+    unrelated = store.add_history("dm:carol", "carol", "其他会话")
+    store.hide_history("dm:bob", [second, last, unrelated])
+    store.close()
+    reopened = ClientStore(path)
+    assert [row[0] for row in reopened.history_rows("dm:bob", 80)] == [first]
+    assert [row[0] for row in reopened.search_history("重复")] == [first]
+    assert not reopened.search_history("不再显示", "dm:bob")
+    assert {row[0]: row[2] for row in reopened.recent_messages()} == {"dm:bob": "重复内容", "dm:carol": "其他会话"}
+    reopened.close()
+
+
+def test_favorites_are_local_encrypted_and_removable(tmp_path) -> None:
+    path = tmp_path / "alice.db"
+    store = ClientStore(path)
+    store.create("password123", generate_identity("alice"))
+    first = {"id": "a", "text": "private favorite"}
+    second = {"id": "b", "text": "第二条"}
+    store.save_favorites([first, second])
+    assert b"private favorite" not in store.conn.execute("SELECT blob FROM favorites WHERE id='a'").fetchone()[0]
+    store.close()
+    reopened = ClientStore(path)
+    reopened.unlock("password123")
+    assert reopened.list_favorites() == [second, first]
+    reopened.save_favorites([first])
+    reopened.remove_favorite("b")
+    assert reopened.list_favorites() == [first]
+    reopened.close()
+
+
 def test_session_and_outbox_commit_together(tmp_path) -> None:
     alice = generate_identity("alice")
     bob = generate_identity("bob")

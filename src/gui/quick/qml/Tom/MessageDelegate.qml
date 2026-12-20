@@ -39,20 +39,53 @@ Item {
     property QtObject chat
     signal menuRequested(var row, real x, real y)
     signal avatarClicked(string sender)
+    signal toggle()
+    property bool selecting: false
+    property bool checked: false
+    property bool located: false
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.dark ? "#343F37" : "#E0ECDF"
+        opacity: row.located && !row.selecting ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: Theme.slide } }
+    }
 
     readonly property int avatarSize: 36
-    readonly property int sideGap: 20
-    readonly property real maxBubble: Math.max(160, Math.min(width * 0.62, 520))
+    readonly property int sideGap: width < 450 ? 14 : 22
+    readonly property real maxBubble: Math.max(140, Math.min(width - 156, width * 0.65, 560))
     readonly property bool isFile: media !== "" && media !== "image" && media !== "voice" && media !== "video" && media !== "call"
     readonly property bool isText: media === ""
 
     width: ListView.view ? ListView.view.width : 400
-    height: loader.item ? loader.item.implicitHeight + (kind === "message" ? 14 : 8) : 0
+    height: loader.item ? loader.item.implicitHeight + (kind === "message" ? 18 : 6) : 0
 
+    Rectangle {
+        visible: row.selecting && row.kind === "message"
+        anchors.fill: parent
+        color: row.checked ? (Theme.dark ? "#223D31" : "#E2F2E9") : pick.containsMouse ? Theme.hover : "transparent"
+    }
+    MouseArea {
+        id: pick
+        visible: row.selecting && row.kind === "message"
+        anchors.fill: parent
+        z: 2
+        hoverEnabled: true
+        onClicked: row.toggle()
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: row.senderName + " " + (row.body || row.fileName)
+        Accessible.checked: row.checked
+        Accessible.onPressAction: row.toggle()
+        Rectangle {
+            x: 12; y: 18; width: 18; height: 18; radius: 9
+            border.color: row.checked ? Theme.green : Theme.text3
+            color: row.checked ? Theme.green : "transparent"
+            Icon { anchors.centerIn: parent; visible: row.checked; name: "check"; size: 13; color: "white" }
+        }
+    }
     Loader {
         id: loader
         width: parent.width
-        y: row.kind === "message" ? 7 : 4
+        y: row.kind === "message" ? 9 : 3
         sourceComponent: row.kind === "date" ? dateItem : (row.kind === "system" ? systemItem : (row.kind === "security" ? securityItem : messageItem))
     }
 
@@ -140,7 +173,7 @@ Item {
             Avatar {
                 id: face
                 size: row.avatarSize
-                x: row.mine ? row.width - row.sideGap - size : row.sideGap
+                x: row.mine ? row.width - row.sideGap - size : (row.selecting ? 42 : row.sideGap)
                 image: row.mine ? (row.chat ? row.chat.myAvatar.image || "" : "") : row.avatarImage
                 label: row.mine ? (row.chat ? row.chat.myAvatar.text || "" : "") : row.avatarText
                 tint: row.mine ? (row.chat ? row.chat.myAvatar.color || "#65AADD" : "#65AADD") : row.avatarColor
@@ -154,7 +187,7 @@ Item {
             Column {
                 id: column
                 spacing: 4
-                x: row.mine ? face.x - 10 - width : face.x + face.width + 10
+                x: row.mine ? face.x - 12 - width : face.x + face.width + 12
                 width: Math.max(bubbleHolder.width, quoteBox.visible ? quoteBox.width : 0)
 
                 Text {
@@ -222,7 +255,10 @@ Item {
 
                     TapHandler {
                         acceptedButtons: Qt.RightButton
-                        onTapped: (point) => row.menuRequested(row, point.position.x + bubbleHolder.x + column.x, point.position.y + bubbleHolder.y)
+                        onTapped: (point) => {
+                            const p = bubbleHolder.mapToItem(row, point.position.x, point.position.y)
+                            row.menuRequested(row, p.x, p.y)
+                        }
                     }
                 }
 
@@ -259,7 +295,7 @@ Item {
         Item {
             readonly property color fill: row.mine ? Theme.bubbleMine : Theme.bubbleOther
             width: textEdit.width + 24
-            height: Math.max(36, textEdit.implicitHeight + 18)
+            height: Math.max(36, textEdit.implicitHeight + 16)
 
             Rectangle {
                 id: shape
@@ -268,12 +304,13 @@ Item {
                 color: bubbleHover.hovered ? (row.mine ? Theme.bubbleMineHover : Theme.bubbleOtherHover) : parent.fill
             }
             Rectangle {
-                width: 10
-                height: 10
+                width: 9
+                height: 9
                 rotation: 45
+                radius: 1.5
                 color: shape.color
                 y: 13
-                x: row.mine ? parent.width - 6 : -4
+                x: row.mine ? parent.width - 5 : -4
             }
             Text {
                 id: measure
@@ -285,8 +322,8 @@ Item {
             TextEdit {
                 id: textEdit
                 x: 12
-                y: 9
-                width: Math.min(Math.ceil(measure.implicitWidth) + 2, row.maxBubble - 24)
+                y: Math.round((parent.height - height) / 2)
+                width: Math.min(Math.ceil(measure.implicitWidth) + 1, row.maxBubble - 24)
                 text: row.body
                 readOnly: true
                 selectByMouse: true
@@ -295,7 +332,7 @@ Item {
                 color: row.mine ? Theme.bubbleMineText : Theme.text
                 selectionColor: row.mine ? "#6FC24A" : (Theme.dark ? "#2E5E43" : "#B5E7C8")
                 selectedTextColor: Theme.text
-                font.pixelSize: 14
+                font.pixelSize: Theme.messageSize
                 persistentSelection: false
             }
             HoverHandler { id: bubbleHover }
@@ -307,7 +344,7 @@ Item {
         id: imageBubble
         Item {
             readonly property real ratio: row.imageWidth > 0 && row.imageHeight > 0 ? row.imageWidth / row.imageHeight : 1.33
-            readonly property real box: 220
+            readonly property real box: Math.min(230, row.maxBubble)
             width: row.imageUrl === "" ? 160 : Math.max(60, ratio >= 1 ? box : box * ratio)
             height: row.imageUrl === "" ? 120 : Math.max(60, ratio >= 1 ? box / ratio : box)
 
@@ -386,12 +423,12 @@ Item {
             }
             Rectangle {
                 anchors.left: parent.left
-                anchors.right: parent.right
                 anchors.top: parent.top
                 height: 3
                 color: Theme.green
                 visible: row.state === "sending" && row.progress >= 0
-                width: parent.width * Math.max(0, row.progress)
+                width: parent.width * Math.max(0, Math.min(1, row.progress))
+                Behavior on width { NumberAnimation { duration: Theme.quick } }
             }
             MouseArea {
                 anchors.fill: parent
@@ -415,12 +452,13 @@ Item {
                 color: vhover.hovered ? (row.mine ? Theme.bubbleMineHover : Theme.bubbleOtherHover) : (row.mine ? Theme.bubbleMine : Theme.bubbleOther)
             }
             Rectangle {
-                width: 10
-                height: 10
+                width: 9
+                height: 9
                 rotation: 45
+                radius: 1.5
                 color: vshape.color
                 y: 13
-                x: row.mine ? parent.width - 6 : -4
+                x: row.mine ? parent.width - 5 : -4
             }
             Rectangle {
                 anchors.left: parent.left
@@ -480,12 +518,13 @@ Item {
                 color: chover.hovered ? (row.mine ? Theme.bubbleMineHover : Theme.bubbleOtherHover) : (row.mine ? Theme.bubbleMine : Theme.bubbleOther)
             }
             Rectangle {
-                width: 10
-                height: 10
+                width: 9
+                height: 9
                 rotation: 45
+                radius: 1.5
                 color: cshape.color
                 y: 13
-                x: row.mine ? parent.width - 6 : -4
+                x: row.mine ? parent.width - 5 : -4
             }
             Row {
                 id: callRow
@@ -518,8 +557,8 @@ Item {
     Component {
         id: fileBubble
         Item {
-            width: 250
-            height: 88
+            width: Math.min(252, row.maxBubble)
+            height: 102
             Rectangle {
                 id: fshape
                 anchors.fill: parent
@@ -527,12 +566,13 @@ Item {
                 color: fhover.hovered ? Theme.bubbleOtherHover : Theme.bubbleOther
             }
             Rectangle {
-                width: 10
-                height: 10
+                width: 9
+                height: 9
                 rotation: 45
+                radius: 1.5
                 color: fshape.color
                 y: 13
-                x: row.mine ? parent.width - 6 : -4
+                x: row.mine ? parent.width - 5 : -4
             }
             Text {
                 id: fname
@@ -540,6 +580,7 @@ Item {
                 y: 12
                 width: parent.width - 80
                 text: row.fileName
+                textFormat: Text.PlainText
                 color: Theme.text
                 font.pixelSize: 14
                 wrapMode: Text.WrapAnywhere
@@ -550,18 +591,33 @@ Item {
                 x: 14
                 anchors.top: fname.bottom
                 anchors.topMargin: 4
-                text: row.state === "sending" && row.progress >= 0 ? Math.round(row.progress * 100) + "% · " + row.fileSize : row.fileSize
+                text: row.fileSize
+                width: parent.width - 80
+                elide: Text.ElideRight
                 color: Theme.text2
                 font.pixelSize: 12
             }
             Rectangle {
                 anchors.right: parent.right
                 anchors.rightMargin: 14
-                y: 14
+                y: 16
                 width: 38
-                height: 44
+                height: 46
                 radius: 3
                 color: row.fileExt || "#8A8A8A"
+                Rectangle {
+                    anchors.right: parent.right
+                    width: 12
+                    height: 12
+                    color: "#44FFFFFF"
+                    bottomLeftRadius: 3
+                    Rectangle {
+                        x: 1; y: -6
+                        width: 17; height: 17
+                        rotation: 45
+                        color: fshape.color
+                    }
+                }
                 Text {
                     anchors.centerIn: parent
                     text: {
@@ -585,13 +641,15 @@ Item {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                height: 22
+                height: 24
                 Text {
                     x: 14
                     anchors.verticalCenter: parent.verticalCenter
-                    text: row.encrypted ? "TomChat · 端到端加密" : "TomChat"
-                    color: Theme.text3
-                    font.pixelSize: 10
+                    text: row.state === "failed" ? "发送失败" : row.state === "sending"
+                          ? (row.progress > 0 ? "直传中  " + Math.floor(row.progress * 100) + "%" : "正在连接…")
+                          : "TomChat"
+                    color: row.state === "failed" ? Theme.red : Theme.text3
+                    font.pixelSize: 11
                 }
                 Rectangle {
                     anchors.left: parent.left
@@ -599,7 +657,8 @@ Item {
                     height: 2
                     color: Theme.green
                     visible: row.state === "sending" && row.progress >= 0
-                    width: parent.width * Math.max(0, row.progress)
+                    width: parent.width * Math.max(0, Math.min(1, row.progress))
+                    Behavior on width { NumberAnimation { duration: Theme.quick } }
                 }
             }
             HoverHandler { id: fhover }

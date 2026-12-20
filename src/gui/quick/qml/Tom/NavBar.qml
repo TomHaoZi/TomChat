@@ -7,14 +7,15 @@ Rectangle {
     required property QtObject chat
     signal openSettings()
     signal openProfile()
-    width: 64
+    signal browse(int page)
+    implicitWidth: 64
     color: Theme.navBg
 
     Column {
         anchors.top: parent.top
-        anchors.topMargin: Qt.platform.os === "osx" ? 36 : 22
+        anchors.topMargin: Qt.platform.os === "osx" ? 40 : 26
         anchors.horizontalCenter: parent.horizontalCenter
-        spacing: 6
+        spacing: 8
 
         Avatar {
             anchors.horizontalCenter: parent.horizontalCenter
@@ -23,7 +24,7 @@ Rectangle {
             label: root.chat.myAvatar.text || ""
             tint: root.chat.myAvatar.color || "#65AADD"
             ring: Theme.navBg
-            online: root.chat.connected
+            online: false
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
@@ -31,10 +32,11 @@ Rectangle {
             }
         }
 
-        Item { width: 1; height: 18 }
+        Item { width: 1; height: 12 }
 
-        NavItem { page: 0; iconName: "nav-chat"; activeIcon: "nav-chat-fill"; tip: "聊天"; badge: root.chat.unreadTotal }
-        NavItem { page: 1; iconName: "nav-contacts"; activeIcon: "nav-contacts-fill"; tip: "通讯录"; badge: root.chat.contactBadge }
+        NavItem { objectName: "navChats"; page: 0; iconName: "nav-chat"; activeIcon: "nav-chat-fill"; tip: "聊天"; badge: root.chat.unreadTotal }
+        NavItem { objectName: "navContacts"; page: 1; iconName: "nav-contacts"; activeIcon: "nav-contacts-fill"; tip: "通讯录"; badge: root.chat.contactBadge }
+        NavItem { objectName: "navFavorites"; page: 5; iconName: "nav-favorites"; activeIcon: "nav-favorites-fill"; tip: "收藏" }
         NavItem { page: 2; iconName: "nav-moments"; activeIcon: "nav-moments"; tip: "朋友圈" }
         NavItem { page: 3; iconName: "nav-files"; activeIcon: "nav-files"; tip: "文件" }
         NavItem { page: 4; iconName: "nav-room"; activeIcon: "nav-room"; tip: "会议" }
@@ -44,13 +46,13 @@ Rectangle {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 18
         anchors.horizontalCenter: parent.horizontalCenter
-        spacing: 6
+        spacing: 8
         IconButton {
             id: menuButton
             width: 40
             height: 40
             iconName: "nav-menu"
-            iconSize: 22
+            iconSize: 26
             tint: Theme.navIcon
             hoverTint: Theme.navIconHover
             tip: "更多"
@@ -81,21 +83,23 @@ Rectangle {
         height: 40
         hoverEnabled: true
         focusPolicy: Qt.NoFocus
-        onClicked: root.chat.showPage(page)
+        onClicked: root.browse(page)
+        scale: pressed ? 0.91 : 1
+        Behavior on scale { NumberAnimation { duration: Theme.quick; easing.type: Easing.OutCubic } }
         Accessible.name: tip
         background: Item {}
         contentItem: Item {
             Icon {
                 anchors.centerIn: parent
                 name: item.current ? item.activeIcon : item.iconName
-                size: 24
+                size: 28
                 color: item.current ? Theme.green : (item.hovered ? Theme.navIconHover : Theme.navIcon)
             }
             Badge {
                 count: item.badge
                 anchors.right: parent.right
                 anchors.top: parent.top
-                anchors.rightMargin: -2
+                anchors.rightMargin: -5
                 anchors.topMargin: 0
             }
         }

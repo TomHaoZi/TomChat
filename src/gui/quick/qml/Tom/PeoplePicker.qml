@@ -6,15 +6,34 @@ import QtQuick.Layouts
 Popup {
     id: root
     required property QtObject chat
-    property string mode: "group"   // group / chat
+    objectName: "peoplePicker"
+    property string mode: "group"
+    property var messageKeys: []
+    property string favoriteId: ""
+    property bool merge: false
+    readonly property bool forwarding: mode === "forward"
+    readonly property var choices: forwarding ? chat.actions.recipients : chat.friends
+    signal forwarded()
+
+    function share(keys, merged, favorite) {
+        messageKeys = keys.slice()
+        favoriteId = favorite || ""
+        merge = merged
+        start("forward")
+    }
+    onClosed: {
+        messageKeys = []
+        favoriteId = ""
+        picked = []
+    }
     property var picked: []
     property string query: ""
 
     parent: Overlay.overlay
     modal: true
     focus: true
-    width: 600
-    height: 500
+    width: Math.min(600, parent.width - 24)
+    height: Math.min(500, parent.height - 24)
     padding: 0
     x: Math.round((parent.width - width) / 2)
     y: Math.round((parent.height - height) / 2)
@@ -39,13 +58,16 @@ Popup {
         }
         if (at >= 0)
             list.splice(at, 1)
-        else if (list.length < root.chat.maxGroupMembers)
+        else if (list.length < (forwarding ? 9 : root.chat.maxGroupMembers))
             list.push(name)
         picked = list
     }
 
     function finish() {
-        if (mode === "group")
+        if (forwarding) {
+            if (!root.chat.actions.forward(messageKeys, picked, merge, favoriteId)) return
+            forwarded()
+        } else if (mode === "group")
             root.chat.newGroup(groupName.text, picked)
         else if (picked.length === 1)
             root.chat.newChat(picked[0], secret.checked ? "high" : "low")
@@ -63,7 +85,8 @@ Popup {
         spacing: 0
         // 左：好友列表
         ColumnLayout {
-            Layout.preferredWidth: 300
+            Layout.preferredWidth: Math.floor(root.width * 0.48)
+            Layout.maximumWidth: Math.floor(root.width * 0.48)
             Layout.fillHeight: true
             spacing: 0
             SearchBox {
@@ -79,7 +102,8 @@ Popup {
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: WxScrollBar {}
-                model: root.chat.friends.filter((f) => root.query === "" || f.name.toLowerCase().indexOf(root.query) >= 0 || f.display.toLowerCase().indexOf(root.query) >= 0)
+                objectName: "recipientList"
+                model: root.choices.filter((f) => root.query === "" || f.name.toLowerCase().indexOf(root.query) >= 0 || f.display.toLowerCase().indexOf(root.query) >= 0)
                 delegate: Rectangle {
                     required property var modelData
                     readonly property bool on: root.picked.indexOf(modelData.name) >= 0
@@ -87,7 +111,14 @@ Popup {
                     height: 52
                     color: pickHover.hovered ? Theme.listHover : "transparent"
                     HoverHandler { id: pickHover }
-                    TapHandler { onTapped: root.toggle(modelData.name) }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: root.toggle(modelData.name)
+                    }
+                    Accessible.role: Accessible.CheckBox
+                    Accessible.checked: on
+                    Accessible.name: modelData.display
+                    Accessible.onPressAction: root.toggle(modelData.name)
                     Rectangle {
                         id: check
                         x: 16
@@ -125,7 +156,7 @@ Popup {
                 Text {
                     anchors.centerIn: parent
                     visible: friendsView.count === 0
-                    text: "还没有好友"
+                    text: root.query ? "没有匹配结果" : "还没有好友"
                     color: Theme.text3
                     font.pixelSize: 12
                 }
@@ -141,7 +172,7 @@ Popup {
             Layout.margins: 20
             spacing: 12
             Text {
-                text: root.mode === "group"
+                text: root.forwarding ? "发送给（" + root.picked.length + "/9）" : root.mode === "group"
                     ? (root.picked.length ? "已选择 " + root.picked.length + " 个联系人" : "请勾选需要添加的联系人")
                     : "新建聊天"
                 color: Theme.text
@@ -150,14 +181,17 @@ Popup {
             }
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumHeight: 0
+                Layout.preferredHeight: 1
                 Layout.fillHeight: true
+                topPadding: 6
                 spacing: 10
                 clip: true
                 Repeater {
                     model: root.picked
                     Column {
                         required property string modelData
-                        readonly property var info: root.chat.friends.find((f) => f.name === modelData) || ({})
+                        readonly property var info: root.choices.find((f) => f.name === modelData) || ({})
                         width: 52
                         spacing: 4
                         Avatar {
@@ -189,6 +223,13 @@ Popup {
                     }
                 }
             }
+            Text {
+                visible: root.forwarding
+                Layout.fillWidth: true
+                text: root.favoriteId ? "转发 1 条收藏" : (root.merge ? "合并转发 " : "逐条转发 ") + root.messageKeys.length + " 条消息"
+                color: Theme.text2
+                font.pixelSize: 13
+            }
             WxField {
                 id: groupName
                 Layout.fillWidth: true
@@ -202,6 +243,7 @@ Popup {
                 Text {
                     Layout.fillWidth: true
                     text: "私密聊天\n更严格的加密，图片和视频不能另存"
+                    wrapMode: Text.Wrap
                     color: Theme.text2
                     font.pixelSize: 12
                 }
@@ -213,7 +255,8 @@ Popup {
                 Item { Layout.fillWidth: true }
                 WxButton { text: "取消"; kind: "plain"; onClicked: root.close() }
                 WxButton {
-                    text: "完成"
+                    objectName: "confirmRecipients"
+                    text: root.forwarding ? "发送" : "完成"
                     kind: "primary"
                     enabled: root.picked.length > 0
                     onClicked: root.finish()

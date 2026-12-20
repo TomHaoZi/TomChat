@@ -12,7 +12,7 @@ AbstractButton {
     background: Rectangle {
         radius: height / 2
         color: root.checked ? Theme.green : (Theme.dark ? "#444444" : "#E5E5E5")
-        Behavior on color { ColorAnimation { duration: 140 } }
+        Behavior on color { ColorAnimation { duration: Theme.quick } }
     }
     contentItem: Item {
         Rectangle {
@@ -23,7 +23,7 @@ AbstractButton {
             x: root.checked ? root.width - width - 2 : 2
             color: "white"
             border.color: "#14000000"
-            Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            Behavior on x { NumberAnimation { duration: Theme.quick; easing.type: Easing.OutCubic } }
         }
     }
 }

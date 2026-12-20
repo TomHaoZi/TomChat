@@ -13,8 +13,8 @@ Popup {
     padding: 0
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
-    enter: Transition { NumberAnimation { property: "x"; from: root.parent ? root.parent.width : 0; to: root.parent ? root.parent.width - root.width : 0; duration: 160; easing.type: Easing.OutCubic } }
-    exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 100 } }
+    enter: Transition { NumberAnimation { property: "x"; from: root.parent ? root.parent.width : 0; to: root.parent ? root.parent.width - root.width : 0; duration: Theme.slide; easing.type: Easing.OutCubic } }
+    exit: Transition { NumberAnimation { property: "x"; to: root.parent ? root.parent.width : 0; duration: Theme.quick; easing.type: Easing.InQuad } }
 
     background: Rectangle {
         color: Theme.dark ? "#262626" : "#F7F7F7"

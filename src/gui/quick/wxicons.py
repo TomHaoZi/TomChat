@@ -19,6 +19,8 @@ PATHS: dict[str, str] = {
         '<circle fill="current" cx="12" cy="8.2" r="4.2"/>'
         '<path fill="current" d="M3.8 20.6c.5-4.3 4-7 8.2-7s7.7 2.7 8.2 7z"/>'
     ),
+    "nav-favorites": '<path d="M12 20.2 4.4 13a5.7 5.7 0 0 1 7.6-8.1 5.7 5.7 0 0 1 7.6 8.1Z"/><path d="m7.8 9 4.2 4.1 4.2-4.1"/>',
+    "nav-favorites-fill": '<path fill="current" d="M12 20.2 4.4 13a5.7 5.7 0 0 1 7.6-8.1 5.7 5.7 0 0 1 7.6 8.1Z"/>',
     "nav-moments": (
         '<circle cx="12" cy="12" r="8.4"/>'
         '<path d="M12 3.6 15.4 12M20.4 12h-9M16.2 19.3 11 11M7.8 19.3 12.6 12M3.6 12h9M7.8 4.7l5 7.6"/>'

@@ -30,6 +30,7 @@ from src.gui.logic import (
 )
 from src.gui.quick.audio import VoicePlayer, VoiceRecorder
 from src.gui.quick.images import TomImages, avatar_color, avatar_text
+from src.gui.quick.message_actions import MessageActions
 from src.gui.quick.models import DictListModel
 from src.protocol import MAX_GROUP_MEMBERS, ProtocolError
 from src.voice import MIN_VOICE_MS, duration_ms, format_duration, peaks_from_pcm, pcm_to_wav
@@ -56,6 +57,7 @@ MESSAGE_ROLES = [
     "mine",
     "body",
     "clock",
+    "historyTime",
     "state",
     "showAvatar",
     "showName",
@@ -164,6 +166,7 @@ class ChatController(QObject):
         self._pins = _load_set(self.data.get("pins"))
         self._mutes = _load_set(self.data.get("mutes"))
         self._hidden = _load_set(self.data.get("hidden"))
+        self._hidden_chats = _load_set(self.data.get("hidden_chats"))
         self._search = ""
         self._search_mode = False
         self._history_hits: list[dict] = []
@@ -229,6 +232,7 @@ class ChatController(QObject):
         self.updateChecked.connect(self._show_update_result)
         self.updateFinished.connect(self._finish_update)
         self._wire(worker)
+        self._actions = MessageActions(self)
         conv = str(self.data.get("current_conv") or "")
         self._rebuild_conversations()
         if conv and conv.startswith(("dm:", "group:")):
@@ -250,6 +254,10 @@ class ChatController(QObject):
         worker.roomState.connect(self.on_room_state)
 
     # ------------------------------------------------------------ 属性
+    @Property(QObject, constant=True)
+    def actions(self):
+        return self._actions
+
     def _get_conversations(self):
         return self.conversations
 
@@ -481,6 +489,7 @@ class ChatController(QObject):
             user = str(item.get("username") or "")
             if name and user:
                 keys.add(f"request:{user}:{name}")
+        keys.difference_update(self._hidden_chats)
         if self._current and not self._current.startswith(("find:", "wait:")):
             keys.add(self._current)
         ordered = sorted(
@@ -575,6 +584,7 @@ class ChatController(QObject):
         if self._search_mode:
             self._search_mode = False
             self._search = ""
+        self._restore_chat(conv)
         self._current = conv
         self._page = 0
         self._typing_peer = ""
@@ -720,11 +730,14 @@ class ChatController(QObject):
             local_id = str(row.get("local_id") or "")
             attachment = row.get("attachment") if isinstance(row.get("attachment"), dict) else None
             shown = str(attachment.get("caption") or "") if attachment else raw
-            if hidden_key(conv, sender, ts, raw) in self._hidden:
+            history_id = int(row.get("history_id") or 0)
+            if self._hidden and hidden_key(conv, sender, ts, raw) in self._hidden:
                 continue
             call = self._call_record(sender, raw)
             if call is not None:
-                items.append(self._call_item(call, ts, raw, key=f"{ts:.3f}:call:{len(items)}"))
+                item = self._call_item(call, ts, raw, key=f"{ts:.3f}:call:{len(items)}")
+                item.history_id = history_id
+                items.append(item)
                 continue
             kind = classify_row(sender, shown, str(row.get("kind") or ""))
             author, quote, text = ("", "", shown)
@@ -744,7 +757,8 @@ class ChatController(QObject):
                     reply_author=author,
                     reply_text=quote,
                     hint=security_hint(shown) or "",
-                    key=local_id or f"{ts:.3f}:{sender}:{len(items)}:{raw[:16]}",
+                    key=local_id or (f"history:{history_id}" if history_id else f"{ts:.3f}:{sender}:{len(items)}"),
+                    history_id=history_id,
                     attachment=attachment,
                     progress=0.0 if attachment and state == "sending" else -1.0,
                 )
@@ -816,6 +830,7 @@ class ChatController(QObject):
             "mine": item.mine,
             "body": item.body if not item.hint else f"{item.body}\n{item.hint}",
             "clock": message_clock(item.ts),
+            "historyTime": time.strftime("%Y-%m-%d %H:%M", time.localtime(item.ts)),
             "state": item.state,
             "showAvatar": True,
             "showName": bool(item.show_name),
@@ -890,10 +905,12 @@ class ChatController(QObject):
         kind: str = "chat",
         local_id: str = "",
         attachment: dict | None = None,
+        history_id: int = 0,
     ) -> ChatItem:
         call = self._call_record(sender, body)
         if call is not None:
             item = self._call_item(call, ts, body, key=uuid.uuid4().hex)
+            item.history_id = history_id
             self._items.append(item)
             self._publish()
             self.scrollToEnd.emit(True)
@@ -913,6 +930,7 @@ class ChatController(QObject):
             reply_text=quote,
             hint=security_hint(body) or "",
             key=local_id or uuid.uuid4().hex,
+            history_id=history_id,
             attachment=attachment,
             progress=0.0 if attachment and state == "sending" else -1.0,
         )
@@ -1020,6 +1038,7 @@ class ChatController(QObject):
                 caption=str(attachment.get("caption") or item.body),
                 name=str(attachment.get("name") or ""),
                 mime=str(attachment.get("mime") or ""),
+                **attachment.get("forward", {}),
             )
             return
         self._refresh_item(item)
@@ -1258,13 +1277,7 @@ class ChatController(QObject):
 
     @Slot(str)
     def deleteMessage(self, key: str) -> None:
-        item = self._find(key)
-        if item is None or not self._current:
-            return
-        self._hidden.add(hidden_key(self._current, item.sender, item.ts, item.raw or item.body))
-        self._submit("set_ui", hidden=json.dumps(sorted(self._hidden), ensure_ascii=False))
-        self._items = [current for current in self._items if current is not item]
-        self._publish()
+        self._actions.deleteSelected([key])
 
     # ------------------------------------------------------------ 收消息
     @Slot(object)
@@ -1274,6 +1287,7 @@ class ChatController(QObject):
         kind = str(item.get("kind") or "chat")
         local_id = str(item.get("local_id") or "")
         sender = str(item.get("sender") or "")
+        history_id = int(item.get("history_id") or 0)
         if kind == "typing":
             self._typing_peer = sender
             self.headerChanged.emit()
@@ -1291,7 +1305,7 @@ class ChatController(QObject):
                 self.toast.emit(note, False)
             return
         if kind == "call_note":
-            self._call_note(str(item.get("conv") or ""), str(item.get("text") or ""))
+            self._call_note(str(item.get("conv") or ""), str(item.get("text") or ""), history_id)
             return
         if kind in {"social", "moment"}:
             return
@@ -1313,18 +1327,18 @@ class ChatController(QObject):
             self.headerChanged.emit()
         if kind == "file_progress":
             if conv and conv == self._current and attachment and local_id:
-                self._upsert_file(local_id, sender, attachment, "sending", create=True)
+                self._upsert_file(local_id, sender, attachment, "sending")
             return
-        if kind == "file" and attachment and local_id:
-            if self._upsert_file(local_id, sender, attachment, "accepted", create=conv == self._current):
-                return
+        if kind == "file" and attachment and local_id and conv == self._current:
+            self._upsert_file(local_id, sender, attachment, "accepted", history_id)
+            return
         if conv and conv == self._current:
-            self.append_message(sender, body, time.time(), mine=False, kind=kind, attachment=attachment)
+            self.append_message(sender, body, time.time(), mine=False, kind=kind, attachment=attachment, history_id=history_id)
             self._pending_new += 1
             self.newBelow.emit(self._pending_new)
         elif conv:
-            if conv not in self._mutes:
-                self.unread[conv] = self.unread.get(conv, 0) + 1
+            self._restore_chat(conv)
+            self.unread[conv] = self.unread.get(conv, 0) + 1
             self._submit("mark_read", unread=self.unread)
             self._rebuild_conversations()
             self._notify(conv, sender, body or ("[文件]" if attachment else ""))
@@ -1346,24 +1360,17 @@ class ChatController(QObject):
             except Exception:
                 pass
 
-    def _upsert_file(self, local_id: str, sender: str, attachment: dict, state: str, *, create: bool) -> bool:
+    def _upsert_file(self, local_id: str, sender: str, attachment: dict, state: str, history_id: int = 0) -> None:
         existing = self._find(local_id)
+        if existing is None and history_id:
+            existing = next((m for m in self._items if m.history_id == history_id), None)
         if existing is None:
-            digest = str(attachment.get("sha256") or "")
-            name = str(attachment.get("name") or "")
-            for current in self._items:
-                other = current.attachment or {}
-                if digest and other.get("sha256") == digest and other.get("name") == name and other.get("path"):
-                    existing = current
-                    break
-        if existing is None:
-            if not create:
-                return False
             self.append_message(
                 sender, str(attachment.get("caption") or ""), time.time(), mine=False,
-                state=state, kind="file", local_id=local_id, attachment=attachment,
+                state=state, kind="file", local_id=local_id, attachment=attachment, history_id=history_id,
             )
-            return True
+            return
+        existing.history_id = history_id or existing.history_id
         existing.attachment = attachment
         existing.state = state
         existing.progress = 0.0 if state == "sending" else -1.0
@@ -1372,7 +1379,6 @@ class ChatController(QObject):
             existing.body = caption
         existing.local_id = local_id
         self._refresh_item(existing)
-        return True
 
     # ------------------------------------------------------------ 语音消息
     @Slot()
@@ -1520,10 +1526,12 @@ class ChatController(QObject):
         if action == "export_video" and isinstance(data, str):
             self.toast.emit(data, False)
             return
-        if action in {"send_file", "send_voice"} and isinstance(data, dict):
+        if action in {"send", "send_file", "send_voice"} and isinstance(data, dict):
             local_id = str(data.get("local_id") or "")
             attachment = data.get("attachment")
             item = self._find(local_id)
+            if item is not None and data.get("history_id"):
+                item.history_id = int(data["history_id"])
             if item is not None and isinstance(attachment, dict):
                 old = item.attachment if isinstance(item.attachment, dict) else {}
                 merged = dict(attachment)
@@ -1691,12 +1699,34 @@ class ChatController(QObject):
         self._rebuild_conversations()
         self.headerChanged.emit()
 
+    def _restore_chat(self, key: str) -> None:
+        if key in self._hidden_chats:
+            self._hidden_chats.remove(key)
+            self._submit("set_ui", hidden_chats=json.dumps(sorted(self._hidden_chats)))
+
     @Slot(str)
     def hideConversation(self, key: str) -> None:
+        if not key.startswith(("dm:", "group:")):
+            return
+        self._hidden_chats.add(key)
+        self._submit("set_ui", hidden_chats=json.dumps(sorted(self._hidden_chats)))
         self.unread[key] = 0
         self._submit("mark_read", unread=self.unread)
         if key == self._current:
             self.closeConversation()
+            self._submit("set_ui", current_conv="")
+        self._rebuild_conversations()
+
+    @Slot(str)
+    def markUnread(self, key: str) -> None:
+        self.unread[key] = max(1, self.unread.get(key, 0))
+        self._submit("mark_read", unread=self.unread)
+        self._rebuild_conversations()
+
+    @Slot()
+    def markAllRead(self) -> None:
+        self.unread.clear()
+        self._submit("mark_read", unread={})
         self._rebuild_conversations()
 
     @Slot(str)
@@ -2549,12 +2579,13 @@ class ChatController(QObject):
                 self._start_camera()
         self.callChanged.emit()
 
-    def _call_note(self, conv: str, body: str) -> None:
+    def _call_note(self, conv: str, body: str, history_id: int = 0) -> None:
         if not body:
             return
         if conv and conv == self._current:
-            self.append_message("系统", body, time.time(), mine=False, kind="chat")
-        elif conv and conv not in self._mutes:
+            self.append_message("系统", body, time.time(), mine=False, kind="chat", history_id=history_id)
+        elif conv:
+            self._restore_chat(conv)
             self.unread[conv] = self.unread.get(conv, 0) + 1
             self._submit("mark_read", unread=self.unread)
             self._rebuild_conversations()

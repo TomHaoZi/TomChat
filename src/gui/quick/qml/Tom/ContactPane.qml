@@ -10,6 +10,16 @@ Rectangle {
 
     readonly property var card: chat.contactCard
     readonly property var req: chat.requests
+    property bool showBack: false
+    signal browse()
+
+    IconButton {
+        objectName: "showContacts"
+        visible: root.showBack
+        x: 8; y: Theme.headerHeight - height - 12
+        iconName: "back"; tip: "返回通讯录"
+        onClicked: root.browse()
+    }
 
     EmptyState {
         anchors.fill: parent
@@ -200,6 +210,7 @@ Rectangle {
     // ---------------------------------------------------------------- 新的朋友
     Flickable {
         anchors.fill: parent
+        anchors.topMargin: root.showBack ? Theme.headerHeight : 0
         visible: root.card.kind === "new"
         contentHeight: newColumn.implicitHeight + 60
         clip: true
@@ -209,7 +220,7 @@ Rectangle {
         ColumnLayout {
             id: newColumn
             x: Math.max(24, (parent.width - width) / 2)
-            y: Qt.platform.os === "osx" ? 40 : 24
+            y: root.showBack ? 0 : (Qt.platform.os === "osx" ? 40 : 24)
             width: Math.min(560, root.width - 48)
             spacing: 8
 

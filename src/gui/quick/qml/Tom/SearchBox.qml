@@ -12,6 +12,11 @@ FocusScope {
     implicitHeight: 26
     implicitWidth: 200
 
+    function activate() {
+        field.forceActiveFocus()
+        field.selectAll()
+    }
+
     function clear() {
         field.text = ""
     }
@@ -22,6 +27,7 @@ FocusScope {
         color: field.activeFocus ? Theme.searchFocus : Theme.searchBg
         border.width: field.activeFocus ? 1 : 0
         border.color: Theme.fieldLine
+        Behavior on color { ColorAnimation { duration: Theme.quick } }
     }
 
     Row {
@@ -29,7 +35,7 @@ FocusScope {
         spacing: 4
         anchors.verticalCenter: parent.verticalCenter
         x: field.activeFocus || field.text ? 8 : (root.width - width) / 2
-        Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+        Behavior on x { NumberAnimation { duration: Theme.quick; easing.type: Easing.OutCubic } }
         Icon {
             name: "search"
             size: 13
@@ -63,7 +69,7 @@ FocusScope {
         onAccepted: root.accepted()
         Keys.onEscapePressed: {
             root.clear()
-            field.focus = false
+            root.focus = false
             root.escaped()
         }
     }

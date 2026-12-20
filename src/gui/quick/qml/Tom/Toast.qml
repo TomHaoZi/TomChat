@@ -25,7 +25,7 @@ Item {
         color: Theme.toastBg
         opacity: 0
         visible: opacity > 0
-        Behavior on opacity { NumberAnimation { duration: 180 } }
+        Behavior on opacity { NumberAnimation { duration: Theme.slide } }
 
         Row {
             id: row

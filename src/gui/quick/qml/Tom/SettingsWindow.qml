@@ -174,6 +174,16 @@ Window {
                     y: 28
                     width: parent.width - 64
                     spacing: 12
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text { text: "减少动态效果"; color: Theme.text; font.pixelSize: 14; Layout.fillWidth: true }
+                        WxSwitch {
+                            Accessible.name: "减少动态效果"
+                            checked: Theme.layout.reduceMotion
+                            onToggled: Theme.layout.reduceMotion = checked
+                        }
+                    }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
                     Text { text: "版本更新"; color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
                     Text { text: "当前版本 " + win.chat.version; color: Theme.text2; font.pixelSize: 13 }
                     Text {

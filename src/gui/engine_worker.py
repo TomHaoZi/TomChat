@@ -6,11 +6,12 @@ import asyncio
 import threading
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
-from src.attachments import attachment_view, preview_text
+from src.attachments import attachment_root, attachment_view, preview_text
 from src.client import (
     IMAGE_PREVIEW_LIMIT,
     ChatEngine,
@@ -281,6 +282,7 @@ class EngineWorker(QThread):
             "pins": engine.store.load_ui_value("pins", ""),
             "mutes": engine.store.load_ui_value("mutes", ""),
             "hidden": engine.store.load_ui_value("hidden", ""),
+            "hidden_chats": engine.store.load_ui_value("hidden_chats", ""),
             "pending": [
                 {
                     "local_id": row[0],
@@ -423,13 +425,17 @@ class EngineWorker(QThread):
         if action == "history":
             conv = str(payload["conv"])
             rows = []
-            for sender, body, ts in engine.store.get_history(conv, limit=1000):
-                row: dict[str, Any] = {"sender": sender, "body": body, "ts": ts}
+            for row_id, sender, body, ts in engine.store.history_rows(conv, limit=1000):
+                row: dict[str, Any] = {"history_id": row_id, "sender": sender, "body": body, "ts": ts}
                 view = attachment_view(engine.store.path, body)
                 if view is not None:
                     row["attachment"] = self._decorate_attachment(conv, view)
                 rows.append(row)
             self.historyReady.emit(conv, rows)
+        elif action == "hide_history":
+            engine.store.hide_history(payload["conv"], payload["ids"])
+            self.actionResult.emit(action, True, payload)
+            self.snapshot.emit(self._snapshot())
         elif action == "search":
             rows = [
                 {
@@ -534,6 +540,12 @@ class EngineWorker(QThread):
         elif action == "mark_read":
             unread = dict(payload.get("unread", {}))
             engine.store.save_unread(unread)
+        elif action in {"favorites_list", "favorites_add", "favorites_remove"}:
+            if action == "favorites_add":
+                engine.store.save_favorites(payload["items"])
+            elif action == "favorites_remove":
+                engine.store.remove_favorite(payload["item_id"])
+            self.actionResult.emit(action, True, engine.store.list_favorites())
         elif action == "set_ui":
             for key, value in payload.items():
                 engine.store.save_ui_value(str(key), str(value))
@@ -699,12 +711,13 @@ class EngineWorker(QThread):
         engine.store.save_message_status(local_id, conv, text, "sending")
         if conv.startswith("dm:"):
             peer, _tid = split_dm_conv(conv)
-            await engine.send_text(text, peer=peer, conv=conv)
+            history_id = await engine.send_text(text, peer=peer, conv=conv)
         elif conv.startswith("group:"):
-            await engine.send_text(text, group=conv[6:])
+            history_id = await engine.send_text(text, group=conv[6:])
         else:
             raise ValueError("会话 ID 无效")
         engine.store.update_message_status(local_id, "accepted")
+        self.actionResult.emit("send", True, {"local_id": local_id, "history_id": history_id})
         self.messageState.emit(local_id, "accepted", "")
         self.snapshot.emit(self._snapshot())
 
@@ -731,12 +744,34 @@ class EngineWorker(QThread):
         else:
             raise ValueError("会话 ID 无效")
         kwargs["until_offered"] = True
-        history = await engine.send_file(payload.get("path") or None, **kwargs)
+        if payload.get("source_conv") and engine.store.load_file_job(local_id) is None:
+            history = await self._forward_attachment(payload, kwargs)
+        else:
+            history = await engine.send_file(payload.get("path") or None, **kwargs)
         if engine.outgoing_file_pending(local_id):
             asyncio.create_task(self._finish_offered_file("send_file", local_id, conv))
             self.snapshot.emit(self._snapshot())
             return
         self._accept_sent_file("send_file", local_id, conv, history)
+
+    async def _forward_attachment(self, payload: dict[str, Any], kwargs: dict[str, Any]) -> str:
+        assert self.engine is not None
+        engine = self.engine
+        if engine.store.get_conversation_privacy(payload["source_conv"]) == "high":
+            raise ValueError("私密聊天不能转发")
+        digest = payload.get("expected_digest")
+        if not digest:
+            raise ValueError("缺少原文件摘要，请重新打开聊天后再转发")
+        if not payload.get("forward_id"):
+            path = Path(payload["path"]).resolve()
+            files = (attachment_root(engine.store.path) / "files").resolve()
+            if files not in path.parents or not path.is_file():
+                raise ValueError("文件已移除或内容已改变，无法转发")
+            return await engine.send_file(str(path), expected_digest=digest, **kwargs)
+        meta = engine._load_media_record(payload["forward_id"])
+        if meta.sha256.hex() != digest or meta.mime != payload["mime"] or meta.name != payload["name"]:
+            raise ValueError("媒体与原始记录不匹配")
+        return await engine.send_file(cached_media=meta, expected_digest=digest, **kwargs)
 
     async def _send_voice(self, payload: dict[str, Any]) -> None:
         assert self.engine is not None
@@ -787,7 +822,9 @@ class EngineWorker(QThread):
         view = attachment_view(engine.store.path, history) if isinstance(history, str) else None
         if isinstance(view, dict):
             view = self._decorate_attachment(conv, view)
-        self.actionResult.emit(action, True, {"local_id": local_id, "attachment": view})
+        self.actionResult.emit(action, True, {
+            "local_id": local_id, "attachment": view, "history_id": (job or {}).get("history_id", 0),
+        })
         self.snapshot.emit(self._snapshot())
 
     async def _finish_offered_file(self, action: str, local_id: str, conv: str) -> None:

@@ -7,7 +7,28 @@ import QtQuick.Dialogs
 Rectangle {
     id: root
     required property QtObject chat
-    color: Theme.chatBg
+    signal showHistory()
+    property var drafts: ({})
+    property string editing: ""
+    readonly property int neededHeight: compose.recording ? 194
+        : 126 + (compose.staged ? 64 : 0) + (compose.replyText ? 34 : 0)
+    color: input.activeFocus ? Theme.cardBg : Theme.chatBg
+    Behavior on color { ColorAnimation { duration: Theme.quick } }
+
+    function switchTo(conv) {
+        if (conv === editing) return
+        mentionPanel.close()
+        if (editing) {
+            if (input.text.trim()) drafts[editing] = input.text
+            else delete drafts[editing]
+            draftsChanged()
+            if (root.compose.staged) root.chat.clearStaged()
+        }
+        editing = conv
+        input.text = drafts[conv] || ""
+        input.cursorPosition = input.length
+        if (conv) Qt.callLater(focusInput)
+    }
 
     readonly property var compose: chat.compose
     readonly property bool canType: compose.canSend === true
@@ -31,14 +52,14 @@ Rectangle {
         // ------------------------------------------------------------ 工具栏
         RowLayout {
             Layout.fillWidth: true
-            Layout.preferredHeight: 40
+            Layout.preferredHeight: 44
             Layout.leftMargin: 14
             Layout.rightMargin: 14
-            spacing: 4
+            spacing: 6
             IconButton {
                 id: emojiButton
                 iconName: "emoji"
-                iconSize: 21
+                iconSize: 24
                 tip: "表情"
                 hoverTint: Theme.text
                 active: emojiPanel.opened
@@ -46,24 +67,32 @@ Rectangle {
             }
             IconButton {
                 iconName: "folder"
-                iconSize: 21
+                iconSize: 24
                 tip: "发送文件"
                 hoverTint: Theme.text
                 onClicked: openDialog.open()
             }
             IconButton {
                 iconName: "mic"
-                iconSize: 21
+                iconSize: 24
                 tip: "语音消息"
                 hoverTint: Theme.text
                 active: root.compose.recording === true
                 onClicked: root.compose.recording ? root.chat.finishRecording(false) : root.chat.startRecording()
             }
+            IconButton {
+                objectName: "chatHistoryButton"
+                iconName: "history"
+                iconSize: 23
+                tip: "聊天记录"
+                hoverTint: Theme.text
+                onClicked: root.showHistory()
+            }
             Item { Layout.fillWidth: true }
             IconButton {
                 visible: root.chat.header.kind === "dm"
                 iconName: "phone"
-                iconSize: 20
+                iconSize: 23
                 tip: "语音通话"
                 hoverTint: Theme.text
                 onClicked: root.chat.dial(false)
@@ -71,7 +100,7 @@ Rectangle {
             IconButton {
                 visible: root.chat.header.kind === "dm"
                 iconName: "video"
-                iconSize: 21
+                iconSize: 24
                 tip: "视频通话"
                 hoverTint: Theme.text
                 onClicked: root.chat.dial(true)
@@ -119,7 +148,7 @@ Rectangle {
                 spacing: 10
                 Item {
                     Layout.preferredWidth: 40
-                    Layout.preferredHeight: 40
+                    Layout.preferredHeight: 44
                     RoundImage {
                         anchors.fill: parent
                         visible: root.compose.stagedImage !== ""
@@ -173,9 +202,10 @@ Rectangle {
                 ScrollBar.vertical: WxScrollBar { parent: scroller; x: scroller.width - width; height: scroller.height }
                 TextArea {
                     id: input
+                    objectName: "chatInput"
                     enabled: root.canType
                     wrapMode: TextEdit.Wrap
-                    font.pixelSize: 14
+                    font.pixelSize: Theme.messageSize
                     color: Theme.text
                     selectByMouse: true
                     selectionColor: Theme.dark ? "#2E5E43" : "#B5E7C8"
@@ -187,7 +217,31 @@ Rectangle {
                     topPadding: 2
                     background: null
                     textFormat: TextEdit.PlainText
+                    onCursorPositionChanged: {
+                        if (mentionPanel.visible && cursorPosition <= mentionPanel.start) mentionPanel.close()
+                    }
+                    onTextChanged: {
+                        if (!activeFocus || inputMethodComposing || root.chat.header.kind !== "group") return
+                        const before = text.slice(0, cursorPosition)
+                        if (/(^|\s)@$/.test(before)) {
+                            mentionPanel.start = cursorPosition - 1
+                            mentions.currentIndex = 0
+                            mentionPanel.open()
+                        } else if (mentionPanel.visible && (cursorPosition <= mentionPanel.start || /\s/.test(mentionPanel.query))) {
+                            mentionPanel.close()
+                        }
+                    }
                     Keys.onPressed: (event) => {
+                        if (mentionPanel.visible && !input.inputMethodComposing) {
+                            if (event.key === Qt.Key_Escape) mentionPanel.close()
+                            else if (event.key === Qt.Key_Up) mentions.decrementCurrentIndex()
+                            else if (event.key === Qt.Key_Down) mentions.incrementCurrentIndex()
+                            else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Tab)
+                                mentionPanel.choose(mentions.currentIndex)
+                            else return
+                            event.accepted = true
+                            return
+                        }
                         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                             if (event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)) {
                                 input.insert(input.cursorPosition, "\n")
@@ -277,31 +331,25 @@ Rectangle {
             Layout.topMargin: 4
             visible: !root.compose.recording
             Item { Layout.fillWidth: true }
-            Text {
-                text: "Enter 发送，Shift+Enter 换行"
-                color: Theme.text3
-                font.pixelSize: 11
-                visible: input.activeFocus && input.text.length > 0
-                Layout.rightMargin: 8
-            }
             AbstractButton {
                 id: sendButton
-                implicitWidth: 84
-                implicitHeight: 30
+                implicitWidth: 88
+                implicitHeight: 32
                 hoverEnabled: true
                 Accessible.name: "发送"
                 enabled: root.canType && (input.text.trim() !== "" || root.compose.staged === true)
                 onClicked: root.send()
                 background: Rectangle {
                     radius: 4
-                    color: !sendButton.enabled ? (Theme.dark ? "#2E2E2E" : "#E9E9E9")
-                        : sendButton.pressed ? Theme.greenPress
-                        : sendButton.hovered ? Theme.greenHover : Theme.green
+                    color: sendButton.enabled && sendButton.hovered
+                        ? (sendButton.pressed ? Theme.greenPress : Theme.green)
+                        : (Theme.dark ? "#343434" : "#E9E9E9")
+                    Behavior on color { ColorAnimation { duration: Theme.quick } }
                 }
                 contentItem: Text {
-                    text: "发送(S)"
-                    color: sendButton.enabled ? "white" : (Theme.dark ? "#666666" : "#B2B2B2")
-                    font.pixelSize: 13
+                    text: Qt.platform.os === "osx" ? "发送" : "发送(S)"
+                    color: sendButton.enabled && sendButton.hovered ? "white" : (Theme.dark ? Theme.green : "#07A653")
+                    font.pixelSize: 14
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }
@@ -310,11 +358,59 @@ Rectangle {
     }
 
     Popup {
+        id: mentionPanel
+        objectName: "mentionPanel"
+        property int start: 0
+        readonly property string query: visible ? input.text.slice(start + 1, input.cursorPosition).toLowerCase() : ""
+        x: 16; y: -height - 2
+        width: 208
+        height: Math.min(228, root.y - 8, Math.max(1, mentions.count) * 42 + 8)
+        padding: 4
+        focus: false
+        function choose(index) {
+            const member = mentions.model[index]
+            const end = input.cursorPosition
+            close()
+            if (member && input.text[start] === "@") {
+                input.remove(start, end)
+                input.insert(start, "@" + member.display + " ")
+            }
+            input.forceActiveFocus()
+        }
+        background: Rectangle { color: Theme.menuBg; border.color: Theme.line; radius: 5 }
+        contentItem: ListView {
+            id: mentions
+            clip: true
+            keyNavigationWraps: true
+            model: mentionPanel.visible ? root.chat.header.members.filter(m => m.name !== root.chat.me
+                && (m.display + " " + m.name).toLowerCase().includes(mentionPanel.query)) : []
+            onCountChanged: if (count > 0 && currentIndex < 0) currentIndex = 0
+            delegate: AbstractButton {
+                required property var modelData
+                required property int index
+                width: mentions.width; height: 42
+                hoverEnabled: true
+                focusPolicy: Qt.NoFocus
+                onClicked: mentionPanel.choose(index)
+                background: Rectangle { color: parent.hovered || mentions.currentIndex === parent.index ? Theme.menuHover : "transparent" }
+                contentItem: RowLayout {
+                    spacing: 8
+                    Avatar { Layout.leftMargin: 8; size: 28; label: modelData.text; tint: modelData.color; image: modelData.image }
+                    Text { Layout.fillWidth: true; text: modelData.display; textFormat: Text.PlainText; color: Theme.text; font.pixelSize: 14; elide: Text.ElideRight }
+                }
+            }
+            Text { anchors.centerIn: parent; visible: mentions.count === 0; text: "没有匹配的群成员"; color: Theme.text2; font.pixelSize: 13 }
+        }
+    }
+
+    onVisibleChanged: if (!visible) mentionPanel.close()
+    Popup {
         id: emojiPanel
         y: -height - 4
         x: 10
-        width: 8 * 40 + 24
-        height: 5 * 40 + 24
+        width: Math.min(root.width - 20, 8 * 40 + 24)
+        height: Math.min(root.y - 8, 5 * 40 + 24)
+        enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.quick } }
         padding: 12
         background: Rectangle {
             radius: 8
@@ -359,7 +455,7 @@ Rectangle {
 
     Shortcut {
         sequence: "Alt+S"
-        enabled: root.visible && sendButton.enabled
+        enabled: root.visible && root.enabled && sendButton.enabled && input.activeFocus
         onActivated: root.send()
     }
 }

@@ -239,6 +239,15 @@ class ClientStore:
                 state TEXT NOT NULL,
                 PRIMARY KEY (name, epoch)
             );
+            CREATE TABLE IF NOT EXISTS hidden_history (
+                history_id INTEGER PRIMARY KEY
+            );
+            CREATE VIEW IF NOT EXISTS visible_history AS
+                SELECT * FROM history WHERE id NOT IN (SELECT history_id FROM hidden_history);
+            CREATE TABLE IF NOT EXISTS favorites (
+                id TEXT PRIMARY KEY,
+                blob BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS ui_state (
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
@@ -599,12 +608,20 @@ class ClientStore:
         rows = self.conn.execute("SELECT peer FROM sessions").fetchall()
         return [r[0] for r in rows]
 
-    def add_history(self, conv: str, sender: str, body: str) -> None:
-        self.conn.execute(
+    def add_history(self, conv: str, sender: str, body: str) -> int:
+        cursor = self.conn.execute(
             "INSERT INTO history(conv, sender, body, ts) VALUES(?,?,?,?)",
             (conv, sender, body, time.time()),
         )
         self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def hide_history(self, conv: str, ids: list[int]) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO hidden_history(history_id) SELECT id FROM history WHERE conv=? AND id=?",
+                ((conv, row_id) for row_id in ids),
+            )
 
     def replace_history_body(self, conv: str, sender: str, old: str, new: str) -> None:
         self.conn.execute(
@@ -621,11 +638,14 @@ class ClientStore:
         self.conn.commit()
 
     def get_history(self, conv: str, limit: int = 80) -> list[tuple[str, str, float]]:
+        return [(sender, body, ts) for _, sender, body, ts in self.history_rows(conv, limit)]
+
+    def history_rows(self, conv: str, limit: int) -> list[tuple[int, str, str, float]]:
         rows = self.conn.execute(
-            "SELECT sender, body, ts FROM history WHERE conv=? ORDER BY id DESC LIMIT ?",
+            "SELECT id, sender, body, ts FROM visible_history WHERE conv=? ORDER BY id DESC LIMIT ?",
             (conv, limit),
         ).fetchall()
-        return [(r[0], r[1], float(r[2])) for r in reversed(rows)]
+        return list(reversed(rows))
 
     def recent_messages(self) -> list[tuple[str, str, str, float]]:
         rows = self.conn.execute(
@@ -633,7 +653,7 @@ class ClientStore:
             SELECT h.conv, h.sender, h.body, h.ts
             FROM history h
             INNER JOIN (
-                SELECT conv, MAX(id) AS id FROM history GROUP BY conv
+                SELECT conv, MAX(id) AS id FROM visible_history GROUP BY conv
             ) t ON h.id = t.id
             ORDER BY h.id DESC
             """
@@ -651,7 +671,7 @@ class ClientStore:
         if conv:
             rows = self.conn.execute(
                 """
-                SELECT id, conv, sender, body, ts FROM history
+                SELECT id, conv, sender, body, ts FROM visible_history
                 WHERE conv=? AND body LIKE ? ESCAPE '\\'
                 ORDER BY id DESC LIMIT ?
                 """,
@@ -660,7 +680,7 @@ class ClientStore:
         else:
             rows = self.conn.execute(
                 """
-                SELECT id, conv, sender, body, ts FROM history
+                SELECT id, conv, sender, body, ts FROM visible_history
                 WHERE body LIKE ? ESCAPE '\\'
                 ORDER BY id DESC LIMIT ?
                 """,
@@ -782,6 +802,21 @@ class ClientStore:
         if not isinstance(value, dict):
             return {}
         return {str(key): int(count) for key, count in value.items()}
+
+    def save_favorites(self, items: list[dict[str, Any]]) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO favorites(id, blob) VALUES(?, ?)",
+                ((item["id"], self._seal_json(item)) for item in items),
+            )
+
+    def list_favorites(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT blob FROM favorites ORDER BY rowid DESC")
+        return [self._open_json(row[0]) for row in rows]
+
+    def remove_favorite(self, item_id: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM favorites WHERE id=?", (item_id,))
 
     def save_ui_value(self, key: str, value: str) -> None:
         with self.conn:

@@ -124,13 +124,15 @@ Rectangle {
                 anchors.bottomMargin: 12
                 spacing: 8
                 Text {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
                     text: "会议室 " + (root.room.room || "") + "(" + (root.room.members || []).length + ")"
                     color: Theme.text
                     font.pixelSize: 16
                     font.weight: Font.Medium
                 }
                 Text {
-                    visible: (root.room.typing || []).length > 0
+                    visible: root.width >= 620 && (root.room.typing || []).length > 0
                     text: (root.room.typing || []).join("、") + " 正在输入…"
                     color: Theme.green
                     font.pixelSize: 12
@@ -195,7 +197,7 @@ Rectangle {
                     Rectangle {
                         id: bubble
                         visible: modelData.kind !== "system"
-                        width: Math.min(roomText.implicitWidth, messages.width * 0.6) + 24
+                        width: Math.min(roomText.implicitWidth, messages.width - 110) + 24
                         height: roomText.height + 18
                         radius: 4
                         x: modelData.mine ? face.x - 10 - width : face.x + face.width + 10
@@ -204,7 +206,7 @@ Rectangle {
                             id: roomText
                             x: 12
                             y: 9
-                            width: Math.min(implicitWidth, messages.width * 0.6)
+                            width: Math.min(implicitWidth, messages.width - 110)
                             text: modelData.text || ""
                             color: modelData.mine ? Theme.bubbleMineText : Theme.text
                             font.pixelSize: 14
@@ -216,7 +218,7 @@ Rectangle {
             }
 
             Rectangle {
-                Layout.preferredWidth: 180
+                Layout.preferredWidth: root.width < 620 ? 128 : 180
                 Layout.fillHeight: true
                 color: Theme.listBg
                 Rectangle { width: 1; height: parent.height; color: Theme.line }

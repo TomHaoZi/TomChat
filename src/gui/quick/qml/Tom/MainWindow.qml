@@ -7,76 +7,80 @@ import QtQuick.Window
 ApplicationWindow {
     id: win
     required property QtObject chat
-    width: 1000
-    height: 680
-    minimumWidth: 760
-    minimumHeight: 520
+    objectName: "mainWindow"
+    width: Math.min(1040, Screen.desktopAvailableWidth)
+    height: Math.min(720, Screen.desktopAvailableHeight)
+    minimumWidth: 520
+    minimumHeight: 480
+    topPadding: 0
     title: Qt.platform.os === "osx" ? "" : "TomChat"
     color: Theme.chatBg
     flags: Qt.platform.os === "osx"
         ? (Qt.Window | (Qt.ExpandedClientAreaHint || 0) | (Qt.NoTitleBarBackgroundHint || 0))
         : Qt.Window
 
-    property int listWidth: 260
+    readonly property bool compact: width < 740
+    readonly property bool hasList: chat.page === 0 || chat.page === 1
+    readonly property int maxListWidth: Math.min(400, width - nav.width - 402)
+    readonly property int listWidth: compact ? Math.min(320, work.width - 60)
+        : Math.min(maxListWidth, Math.max(218, Theme.layout.listWidth))
+    property bool drawerOpen: false
+    property bool collapsed: false
+    readonly property bool overlayMode: compact || collapsed
+    readonly property bool listShown: hasList && (!overlayMode || drawerOpen)
+    readonly property int page: chat.page
+    readonly property string currentChat: chat.currentConv
 
-    RowLayout {
-        anchors.fill: parent
-        spacing: 0
+    onOverlayModeChanged: drawerOpen = overlayMode && hasList && (page === 1 || !currentChat)
+    onCurrentChatChanged: drawerOpen = overlayMode && !currentChat
+    onPageChanged: {
+        drawerOpen = overlayMode && hasList && (page === 1 || !currentChat)
+        if (Theme.slide) revealPage.restart()
+    }
 
-        NavBar {
-            Layout.fillHeight: true
-            chat: win.chat
-            onOpenSettings: settings.openAt(2)
-            onOpenProfile: settings.openAt(0)
+    NavBar {
+        id: nav
+        z: 3
+        height: parent.height
+        chat: win.chat
+        onOpenSettings: settings.openAt(2)
+        onOpenProfile: settings.openAt(0)
+        onBrowse: (index) => {
+            if (win.overlayMode && index === win.page && win.hasList)
+                win.drawerOpen = !win.drawerOpen
+            else
+                win.chat.showPage(index)
         }
+    }
 
-        Item {
-            Layout.preferredWidth: win.listWidth
-            Layout.fillHeight: true
-            visible: win.chat.page <= 1
-            ChatList {
-                anchors.fill: parent
-                visible: win.chat.page === 0
-                chat: win.chat
-                onNewGroup: picker.start("group")
-                onNewChat: picker.start("chat")
-                onAddFriend: {
-                    win.chat.showPage(1)
-                    win.chat.pickContact("new")
-                    contacts.focusSearch()
-                }
-            }
-            ContactsList {
-                id: contacts
-                anchors.fill: parent
-                visible: win.chat.page === 1
-                chat: win.chat
-                onNewGroup: picker.start("group")
-            }
-            MouseArea {
-                anchors.right: parent.right
-                width: 5
-                height: parent.height
-                cursorShape: Qt.SizeHorCursor
-                property real startX: 0
-                property int startWidth: 0
-                onPressed: (mouse) => {
-                    startX = mapToItem(null, mouse.x, 0).x
-                    startWidth = win.listWidth
-                }
-                onPositionChanged: (mouse) => {
-                    const dx = mapToItem(null, mouse.x, 0).x - startX
-                    win.listWidth = Math.max(220, Math.min(380, startWidth + dx))
-                }
-            }
-        }
+    Item {
+        id: work
+        anchors.left: nav.right
+        anchors.right: parent.right
+        height: parent.height
+        clip: true
 
         StackLayout {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            currentIndex: win.chat.page
+            id: pages
+            x: win.hasList && !win.overlayMode ? win.listWidth : 0
+            width: parent.width - x
+            height: parent.height
+            currentIndex: win.page
+            enabled: !picker.visible && !(win.overlayMode && win.listShown)
+            NumberAnimation {
+                id: revealPage
+                target: pages; property: "opacity"
+                from: 0.68; to: 1; duration: Theme.quick
+            }
             ChatPane {
+                id: pane
+                objectName: "chatPane"
                 chat: win.chat
+                showBack: win.overlayMode
+                onBrowse: win.drawerOpen = true
+                picking: picker.visible
+                onForward: (keys, merge) => picker.share(keys, merge, "")
+                onConversationChanged: if (picker && picker.forwarding) picker.close()
                 onShowPerson: (name) => {
                     if (name === win.chat.me) {
                         settings.openAt(0)
@@ -84,25 +88,111 @@ ApplicationWindow {
                     }
                     win.chat.showPage(1)
                     win.chat.pickContact("dm:" + name)
+                    win.drawerOpen = false
                 }
             }
-            ContactPane { chat: win.chat }
+            ContactPane {
+                chat: win.chat
+                showBack: win.overlayMode
+                onBrowse: win.drawerOpen = true
+            }
             MomentsPage { chat: win.chat }
             FilesPage { chat: win.chat }
             RoomsPage { chat: win.chat }
+            FavoritesPage {
+                chat: win.chat
+                onForward: (itemId) => picker.share([], false, itemId)
+            }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            color: "#26000000"
+            opacity: win.overlayMode && win.listShown ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: Theme.quick } }
+            MouseArea { anchors.fill: parent; onClicked: win.drawerOpen = false }
+        }
+
+        Item {
+            id: sidebar
+            objectName: "conversationSidebar"
+            width: win.listWidth
+            height: parent.height
+            x: win.listShown ? 0 : -width
+            visible: win.hasList && x > -width
+            enabled: win.listShown && !picker.visible
+            Behavior on x {
+                enabled: win.overlayMode && win.hasList
+                NumberAnimation { duration: Theme.slide; easing.type: Easing.OutCubic }
+            }
+            ChatList {
+                id: chats
+                anchors.fill: parent
+                visible: win.page === 0
+                chat: win.chat
+                drafts: pane.drafts
+                onSelectedEntry: {
+                    win.drawerOpen = false
+                    pane.focusInput()
+                }
+                onNewGroup: picker.start("group")
+                onNewChat: picker.start("chat")
+                onAddFriend: {
+                    win.chat.showPage(1)
+                    win.chat.pickContact("new")
+                    if (win.overlayMode) win.drawerOpen = true
+                    Qt.callLater(contacts.focusSearch)
+                }
+            }
+            ContactsList {
+                id: contacts
+                anchors.fill: parent
+                visible: win.page === 1
+                chat: win.chat
+                onSelectedEntry: win.drawerOpen = false
+                onNewGroup: picker.start("group")
+            }
+            MouseArea {
+                id: splitter
+                objectName: "sidebarGrip"
+                visible: !win.overlayMode
+                anchors.horizontalCenter: parent.right
+                width: 7
+                height: parent.height
+                cursorShape: Qt.SizeHorCursor
+                hoverEnabled: true
+                preventStealing: true
+                property real offset: 0
+                onPressed: (mouse) => offset = mouse.x - width / 2
+                onPositionChanged: (mouse) => {
+                    if (!pressed) return
+                    const pos = mapToItem(work, mouse.x, 0).x - offset
+                    Theme.layout.listWidth = Math.round(Math.max(218, Math.min(win.maxListWidth, pos)))
+                }
+                onDoubleClicked: Theme.layout.listWidth = 252
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 2; height: parent.height
+                    color: Theme.green
+                    opacity: splitter.pressed ? 0.8 : splitter.containsMouse ? 0.32 : 0
+                    Behavior on opacity { NumberAnimation { duration: Theme.quick } }
+                }
+            }
         }
     }
 
-    // Mac 透明标题栏下，顶部一条可以拖动窗口
     Item {
         visible: Qt.platform.os === "osx"
-        anchors.left: parent.left
+        anchors.left: nav.right
         anchors.right: parent.right
-        height: 28
-        z: -1
+        height: 20
         DragHandler {
             target: null
             onActiveChanged: if (active) win.startSystemMove()
+        }
+        TapHandler {
+            onDoubleTapped: win.visibility === Window.Maximized ? win.showNormal() : win.showMaximized()
         }
     }
 
@@ -111,6 +201,7 @@ ApplicationWindow {
     PeoplePicker {
         id: picker
         chat: win.chat
+        onForwarded: pane.clearSelection()
     }
 
     WxDialog {
@@ -172,6 +263,23 @@ ApplicationWindow {
 
     Shortcut {
         sequence: StandardKey.Find
-        onActivated: win.chat.showPage(0)
+        onActivated: {
+            win.chat.showPage(0)
+            if (win.overlayMode) win.drawerOpen = true
+            Qt.callLater(chats.focusSearch)
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+S"
+        enabled: win.hasList
+        onActivated: {
+            if (win.compact) win.drawerOpen = !win.drawerOpen
+            else win.collapsed = !win.collapsed
+        }
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: win.overlayMode && win.listShown && !win.chat.searching && !picker.visible
+        onActivated: win.drawerOpen = false
     }
 }
