@@ -60,7 +60,8 @@ from src.gui.logic import (
     list_clock,
     security_hint,
 )
-from src.gui.theme import PALETTES, Palette, lerp_palette, stylesheet
+from src.gui.room_page import RoomBoard, RoomList
+from src.gui.theme import PALETTES, Palette, lerp_palette, stylesheet, system_theme_name
 from src.gui.call_audio import CallCapture, CallPlayback
 from src.gui.call_screen import CallScreen
 from src.gui.call_video import CallCamera
@@ -319,8 +320,10 @@ class MainWindow(QMainWindow):
         self.snapshot_data = initial
         self.unread: dict[str, int] = dict(initial.get("unread", {}))
         self.bubbles: dict[str, MessageBubble] = {}
-        self.theme = "wechat"
+        self.theme = system_theme_name()
         self._palette = PALETTES[self.theme]
+        self._room_ids = [item for item in str(initial.get("rooms") or "").split(",") if item]
+        self._room_view: dict[str, Any] = {}
         self._reduce_motion = bool(initial.get("reduce_motion", False))
         self._connected = bool(initial.get("connected", False))
         self._pane = "list"
@@ -413,7 +416,7 @@ class MainWindow(QMainWindow):
         self.nav = QWidget()
         self.nav.setObjectName("nav")
         self.nav.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.nav.setFixedWidth(54)
+        self.nav.setFixedWidth(64)
         nav_layout = QVBoxLayout(self.nav)
         nav_layout.setContentsMargins(0, 18, 0, 12)
         nav_layout.setSpacing(8)
@@ -428,18 +431,22 @@ class MainWindow(QMainWindow):
         self.nav_contacts = NavButton("contacts")
         self.nav_moments = NavButton("moments")
         self.nav_box = NavButton("box")
+        self.nav_room = NavButton("room")
         self.nav_settings = NavButton("settings")
         for button, tip, page in (
             (self.nav_chat, "聊天", 0),
             (self.nav_contacts, "联系人", 1),
             (self.nav_moments, "朋友圈", 2),
             (self.nav_box, "文件", 3),
+            (self.nav_room, "会议室", 5),
         ):
             button.setToolTip(tip)
+            button.setAccessibleName(tip)
             button.clicked.connect(lambda _checked=False, index=page: self._show_page(index))
             nav_layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignHCenter)
         nav_layout.addStretch(1)
         self.nav_settings.setToolTip("设置")
+        self.nav_settings.setAccessibleName("设置")
         self.nav_settings.clicked.connect(lambda: self._show_page(4))
         nav_layout.addWidget(self.nav_settings, alignment=Qt.AlignmentFlag.AlignHCenter)
         body.addWidget(self.nav)
@@ -572,6 +579,12 @@ class MainWindow(QMainWindow):
         box_layout.addWidget(box_button, alignment=Qt.AlignmentFlag.AlignLeft)
         box_layout.addStretch(1)
 
+        self.page_rooms = RoomList()
+        self.page_rooms.createRequested.connect(self._create_room)
+        self.page_rooms.joinRequested.connect(self._join_room)
+        self.page_rooms.leaveRequested.connect(self._leave_room)
+        self.page_rooms.set_rooms(self._room_ids, "")
+
         self.page_settings = self._build_settings()
 
         self.pages = QWidget()
@@ -583,6 +596,7 @@ class MainWindow(QMainWindow):
             self.page_moments,
             self.page_box,
             self.page_settings,
+            self.page_rooms,
         ]
         for page in self._stack:
             pages_layout.addWidget(page)
@@ -598,6 +612,7 @@ class MainWindow(QMainWindow):
         self.page_moments.hide()
         self.page_box.hide()
         self.page_settings.hide()
+        self.page_rooms.hide()
         self.splitter.addWidget(self.sidebar)
 
         self.chat = QWidget()
@@ -760,6 +775,11 @@ class MainWindow(QMainWindow):
         self.main_stack.addWidget(self.chat)
         self.main_stack.addWidget(self.moment_board)
         self.main_stack.addWidget(self.drop_board)
+        self.room_board = RoomBoard()
+        self.room_board.sendRequested.connect(lambda text: self.worker.submit("room_send", text=text))
+        self.room_board.typingChanged.connect(lambda on: self.worker.submit("room_typing", on=on))
+        self.room_board.leaveRequested.connect(self._leave_room)
+        self.main_stack.addWidget(self.room_board)
         self.splitter.addWidget(self.main_stack)
         self.splitter.setSizes([300, 860])
         self.splitter.setStretchFactor(0, 0)
@@ -942,10 +962,13 @@ class MainWindow(QMainWindow):
         self.worker.callState.connect(self.on_call_state)
         self.worker.callAudio.connect(self.on_call_audio)
         self.worker.callVideo.connect(self.on_call_video)
+        self.worker.roomState.connect(self.on_room_state)
+        hints = QGuiApplication.styleHints()
+        hints.colorSchemeChanged.connect(self._follow_system_appearance)
 
     def apply_theme(self, theme: str, *, persist: bool = True, animate: bool = True) -> None:
         if theme not in PALETTES:
-            theme = "wechat"
+            theme = system_theme_name()
         self.theme = theme
         target = PALETTES[theme]
         if persist:
@@ -989,6 +1012,8 @@ class MainWindow(QMainWindow):
         self.voice_hold.apply_palette(palette)
         if hasattr(self, "call_overlay"):
             self.call_overlay.apply_palette(palette)
+        if hasattr(self, "room_board"):
+            self.room_board.apply_palette(palette)
         self.motion_switch.apply_palette(palette)
         gui_widgets.AVATAR_RING = palette.bg_side
         square = palette.name == "wechat"
@@ -1028,6 +1053,7 @@ class MainWindow(QMainWindow):
             (self.nav_contacts, page == 1),
             (self.nav_moments, page == 2),
             (self.nav_box, page == 3),
+            (self.nav_room, page == 5),
             (self.nav_settings, page == 4),
         ):
             nav.apply_nav(palette.accent, palette.text, rail_muted, rail_hover, palette.unread)
@@ -1050,7 +1076,7 @@ class MainWindow(QMainWindow):
         self._refresh_badges()
 
     def _show_page(self, index: int) -> None:
-        titles = ("聊天", "联系人", "朋友圈", "文件", "设置")
+        titles = ("聊天", "联系人", "朋友圈", "文件", "设置", "会议室")
         self._page = index
         self.side_title.setText(titles[index])
         for i, page in enumerate(self._stack):
@@ -1059,13 +1085,15 @@ class MainWindow(QMainWindow):
             self.main_stack.setCurrentWidget(self.moment_board)
         elif index == 3:
             self.main_stack.setCurrentWidget(self.drop_board)
+        elif index == 5:
+            self.main_stack.setCurrentWidget(self.room_board)
         else:
             self.main_stack.setCurrentWidget(self.chat)
         on_chats = index == 0
         on_contacts = index == 1
         self.menu_button.hide()
         self.side_back.setVisible(not on_chats)
-        self.side_title.setVisible(not on_chats and not on_contacts)
+        self.side_title.setVisible(index not in (0, 1))
         self.compose_button.setVisible(index in (0, 1))
         self.compose_button.setToolTip("新建消息" if index == 0 else "新建")
         searching = index in (0, 1)
@@ -1081,6 +1109,38 @@ class MainWindow(QMainWindow):
         if index == 1:
             self.rebuild_contacts()
             self._fill_people()
+
+    def _follow_system_appearance(self, _scheme: object = None) -> None:
+        self.apply_theme(system_theme_name(), persist=False, animate=not self._reduce_motion)
+
+    def _remember_room(self, room: str) -> None:
+        if room and room not in self._room_ids:
+            self._room_ids.insert(0, room)
+            self._room_ids = self._room_ids[:12]
+            self.worker.submit("set_ui", rooms=",".join(self._room_ids))
+        current = str(self._room_view.get("room") or "")
+        self.page_rooms.set_rooms(self._room_ids, current)
+
+    def _create_room(self, room: str) -> None:
+        self.page_rooms.show_error("")
+        self.worker.submit("room_create", room=room)
+
+    def _join_room(self, room: str) -> None:
+        self.page_rooms.show_error("")
+        self.worker.submit("room_join", room=room)
+
+    def _leave_room(self) -> None:
+        self.worker.submit("room_leave")
+
+    def on_room_state(self, view: object) -> None:
+        data = dict(view) if isinstance(view, dict) else {}
+        self._room_view = data
+        room = str(data.get("room") or "")
+        if room:
+            self._remember_room(room)
+        else:
+            self.page_rooms.set_rooms(self._room_ids, "")
+        self.room_board.render(data, self.username)
 
     def set_reduce_motion(self, enabled: bool) -> None:
         self._reduce_motion = enabled
@@ -2085,9 +2145,15 @@ class MainWindow(QMainWindow):
 
     def on_action_result(self, action: str, ok: bool, data: object) -> None:
         if not ok:
+            if action in {"room_create", "room_join"}:
+                self.page_rooms.show_error(str(data))
+                return
             if action == "materialize_video":
                 self._opening_video = False
             self.show_toast(str(data), error=True)
+            return
+        if action in {"room_create", "room_join", "room_leave", "room_send"} and isinstance(data, dict):
+            self.on_room_state(data)
             return
         if action == "materialize_video" and isinstance(data, dict):
             self._opening_video = False

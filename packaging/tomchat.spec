@@ -4,6 +4,8 @@
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
+
 ROOT = Path(SPECPATH).resolve().parent
 ICON_PNG = ROOT / "packaging" / "icon.png"
 ICON_ICNS = ROOT / "packaging" / "TomChat.icns"
@@ -27,6 +29,9 @@ for discovery_file in DISCOVERY_FILES:
 # Windows 上 cryptography 的 _rust.pyd 依赖这些 DLL。
 # Python 3.15 的 abi3t 扩展还要 python3t.dll，它在 abi3t-compat 目录里。
 binaries = []
+binaries += collect_dynamic_libs("av")
+binaries += collect_dynamic_libs("pylibsrtp")
+binaries += collect_dynamic_libs("cryptography")
 if sys.platform == "win32":
     seen = set()
     roots = (
@@ -61,6 +66,12 @@ a = Analysis(
         "src.gui.app",
         "src.gui.main_window",
         "src.gui.login_dialog",
+        "src.gui.room_page",
+        "src.room.session",
+        "src.room.mesh",
+        "src.room.signaling",
+        "src.room.messages",
+        "src.room.ice",
         "src.gui.call_video",
         "src.gui.call_screen",
         "src.update",
@@ -73,6 +84,9 @@ a = Analysis(
         "PySide6.QtMultimediaWidgets",
         "PySide6.QtSvg",
         "rich",
+        *collect_submodules("aiortc"),
+        *collect_submodules("aioice"),
+        *collect_submodules("av"),
     ],
     hookspath=[],
     hooksconfig={},
@@ -113,8 +127,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "TomChat",
             "CFBundleDisplayName": "TomChat",
-            "CFBundleShortVersionString": "1.2.5",
-            "CFBundleVersion": "1.2.5",
+            "CFBundleShortVersionString": "1.2.6",
+            "CFBundleVersion": "1.2.6",
             "NSHighResolutionCapable": True,
             "NSMicrophoneUsageDescription": "TomChat 需要麦克风来发送语音和通话。",
             "NSCameraUsageDescription": "TomChat 需要摄像头来进行视频通话。",

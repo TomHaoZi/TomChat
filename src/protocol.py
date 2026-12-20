@@ -45,6 +45,10 @@ PROTOCOL_TYPES = (
     "blob_fetch",
     "blob_done",
     "group_sync",
+    "room_create",
+    "room_join",
+    "room_leave",
+    "room_signal",
     "error",
 )
 

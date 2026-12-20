@@ -16,6 +16,7 @@ from src.endpoints import default_host, default_port, remember_connected_uri, re
 from src.paths import user_db_path
 from src.protocol import ProtocolError, fingerprint
 from src.transport import websocket_uri
+from src.room.session import RoomSession
 from src.voice import wav_to_pcm
 
 
@@ -47,6 +48,7 @@ class EngineWorker(QThread):
     callState = Signal(object)
     callAudio = Signal(object)
     callVideo = Signal(object)
+    roomState = Signal(object)
 
     def __init__(self, config: ConnectionConfig) -> None:
         super().__init__()
@@ -57,6 +59,7 @@ class EngineWorker(QThread):
         self._pending_lock = threading.Lock()
         self._stopping = False
         self.engine: ChatEngine | None = None
+        self.room: RoomSession | None = None
 
     def submit(self, action: str, **payload: Any) -> None:
         item = (action, payload)
@@ -93,6 +96,9 @@ class EngineWorker(QThread):
             inbox_task.cancel()
             await asyncio.gather(inbox_task, return_exceptions=True)
         finally:
+            if self.room is not None:
+                await self.room.leave()
+                self.room = None
             if self.engine is not None:
                 await self.engine.close()
                 self.engine = None
@@ -157,6 +163,14 @@ class EngineWorker(QThread):
         engine.on_call = self._emit_call_state
         engine.on_call_audio = self._emit_call_audio
         engine.on_call_video = self._emit_call_video
+        self.room = RoomSession(engine.username, engine.request, self._emit_room)
+
+        async def on_room(msg: dict[str, Any]) -> None:
+            session = self.room
+            if session is not None:
+                await session.handle_server(msg)
+
+        engine.on_room = on_room
         self.engine = engine
         outbox_before = set(engine.store.list_outbox_peers())
         self.connectionChanged.emit(False, "正在连接树莓派…")
@@ -213,7 +227,8 @@ class EngineWorker(QThread):
             "fingerprints": fingerprints,
             "recent": recent,
             "unread": engine.store.load_unread(),
-            "theme": engine.store.load_ui_value("theme", "wechat"),
+            "theme": engine.store.load_ui_value("theme", "system"),
+            "rooms": engine.store.load_ui_value("rooms", ""),
             "reduce_motion": engine.store.load_ui_value("reduce_motion", "0") == "1",
             "current_conv": engine.store.load_ui_value("current_conv"),
             "pins": engine.store.load_ui_value("pins", ""),
@@ -257,6 +272,9 @@ class EngineWorker(QThread):
     def _emit_call_video(self, jpeg: bytes) -> None:
         self.callVideo.emit(bytes(jpeg))
 
+    def _emit_room(self, view: dict[str, Any]) -> None:
+        self.roomState.emit(dict(view))
+
     def push_call_audio(self, pcm: bytes) -> None:
         loop = self._loop
         engine = self.engine
@@ -282,6 +300,9 @@ class EngineWorker(QThread):
             self.snapshot.emit(self._snapshot())
 
     async def _reconnect(self) -> None:
+        if self.room is not None:
+            await self.room.leave()
+            self.room = None
         old = self.engine
         if old is not None:
             await old.close()
@@ -547,8 +568,32 @@ class EngineWorker(QThread):
         elif action == "export_video":
             await engine.export_video(str(payload.get("file_id") or ""), str(payload.get("dest") or ""))
             self.actionResult.emit(action, True, "加密副本已保存")
+        elif action == "room_create":
+            session = self._room()
+            await session.create(str(payload.get("room") or ""))
+            self.actionResult.emit(action, True, session.view())
+        elif action == "room_join":
+            session = self._room()
+            await session.join(str(payload.get("room") or ""))
+            self.actionResult.emit(action, True, session.view())
+        elif action == "room_leave":
+            session = self._room()
+            await session.leave()
+            self.actionResult.emit(action, True, session.view())
+        elif action == "room_send":
+            session = self._room()
+            await session.send_text(str(payload.get("text") or ""))
+            self.actionResult.emit(action, True, session.view())
+        elif action == "room_typing":
+            session = self._room()
+            await session.set_typing(bool(payload.get("on")))
         else:
             raise ValueError(f"未知 GUI 操作：{action}")
+
+    def _room(self) -> RoomSession:
+        if self.room is None:
+            raise RuntimeError("会议室还没准备好")
+        return self.room
 
     def _decorate_attachment(self, conv: str, view: dict[str, Any]) -> dict[str, Any]:
         assert self.engine is not None

@@ -15,7 +15,7 @@ from src.endpoints import default_host, default_port
 from src.gui.engine_worker import ConnectionConfig, EngineWorker
 from src.gui.login_dialog import LoginDialog
 from src.gui.main_window import MainWindow
-from src.gui.theme import FONT_FAMILIES, stylesheet
+from src.gui.theme import FONT_FAMILIES, stylesheet, system_theme_name
 from src.paths import user_db_path
 
 
@@ -89,10 +89,10 @@ def run(argv: list[str] | None = None) -> int:
     app.setStyle("Fusion")
     font = QFont()
     font.setFamilies(list(FONT_FAMILIES))
-    font.setPixelSize(15)
+    font.setPixelSize(13)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(font)
-    app.setStyleSheet(stylesheet("wechat"))
+    app.setStyleSheet(stylesheet(system_theme_name()))
     try:
         from src.gui.mic import request_microphone
 

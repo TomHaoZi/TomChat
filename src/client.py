@@ -261,6 +261,7 @@ class ChatEngine:
     on_call: Any = None
     on_call_audio: Any = None
     on_call_video: Any = None
+    on_room: Any = None
     _call: CallSession | None = None
     _call_out: asyncio.Queue | None = None
     _call_timer_task: asyncio.Task | None = None
@@ -648,6 +649,8 @@ class ChatEngine:
                     "moment_update",
                     "group_invite",
                     "group_join_ready",
+                    "room_peer",
+                    "room_signal",
                 } or (
                     typ == "error" and not delivered
                 ):
@@ -702,6 +705,10 @@ class ChatEngine:
         elif typ == "group_join_ready":
             await self._complete_join(str(msg.get("group") or ""), str(msg.get("username") or ""))
             await self.inbox.put(Incoming("系统", "", None, "presence"))
+        elif typ in {"room_peer", "room_signal"}:
+            handler = self.on_room
+            if handler is not None:
+                await handler(msg)
         elif typ == "error":
             self.last_error = msg.get("message")
             await self.inbox.put(Incoming("", "", None, "sys", self.last_error))

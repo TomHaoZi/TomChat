@@ -26,6 +26,7 @@ class FakeWorker(QObject):
     callState = Signal(object)
     callAudio = Signal(object)
     callVideo = Signal(object)
+    roomState = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()

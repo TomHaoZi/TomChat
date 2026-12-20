@@ -41,6 +41,7 @@ from src.protocol import (
     validate_group_name,
     validate_username,
 )
+from src.room.signaling import MAX_ROOM_MEMBERS, SIGNAL_KINDS, clean_room_id
 from src.social_api import handle_social
 from src.store import ServerStore
 from src.transport import serve_kwargs, tune_tcp
@@ -97,6 +98,8 @@ UNSOLICITED_TYPES = {
     "moment_update",
     "group_invite",
     "group_join_ready",
+    "room_peer",
+    "room_signal",
 }
 
 
@@ -167,6 +170,7 @@ class ChatServer:
         self._relay_bytes = 0
         self._relay_space = asyncio.Event()
         self._relay_space.set()
+        self.rooms: dict[str, set[str]] = {}
 
     async def handler(self, ws: Any) -> None:
         tune_tcp(ws)
@@ -234,6 +238,7 @@ class ChatServer:
                 del self.online[username]
                 log.info("offline user=%s", username)
                 self._drop_owner_relays(username)
+                await self._leave_rooms(username)
                 await self._broadcast_presence()
 
     async def dispatch(self, ws: Any, username: str | None, msg: dict[str, Any]) -> str | None:
@@ -275,6 +280,14 @@ class ChatServer:
             await self.on_group_info(ws, username, msg)
         elif typ == "group_sync":
             await self.on_group_sync(ws, username, msg)
+        elif typ == "room_create":
+            await self.on_room_create(ws, username, msg)
+        elif typ == "room_join":
+            await self.on_room_join(ws, username, msg)
+        elif typ == "room_leave":
+            await self.on_room_leave(ws, username, msg)
+        elif typ == "room_signal":
+            await self.on_room_signal(ws, username, msg)
         elif typ == "blob_begin":
             await self.on_blob_begin(ws, username, msg)
         elif typ == "blob_chunk":
@@ -1309,6 +1322,121 @@ class ChatServer:
                 await peer.send(raw)
             else:
                 self.store.enqueue_offline(m, raw)
+
+
+    async def on_room_create(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        try:
+            room = clean_room_id(msg.get("room"))
+        except ValueError as exc:
+            await ws.send(dumps(error_msg(str(exc))))
+            return
+        members = self.rooms.get(room)
+        if members:
+            await ws.send(dumps(error_msg("房间号已被使用")))
+            return
+        self.rooms[room] = {username}
+        await ws.send(dumps({"type": "room_ok", "room": room, "members": [username]}))
+
+    async def on_room_join(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        try:
+            room = clean_room_id(msg.get("room"))
+        except ValueError as exc:
+            await ws.send(dumps(error_msg(str(exc))))
+            return
+        members = self.rooms.get(room)
+        if members is None:
+            await ws.send(dumps(error_msg("会议室不存在")))
+            return
+        if username not in members and len(members) >= MAX_ROOM_MEMBERS:
+            await ws.send(dumps(error_msg("会议室已满")))
+            return
+        members.add(username)
+        await ws.send(dumps({"type": "room_ok", "room": room, "members": sorted(members)}))
+        await self._broadcast_room(room, joined=username)
+
+    async def on_room_leave(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        try:
+            room = clean_room_id(msg.get("room"))
+        except ValueError as exc:
+            await ws.send(dumps(error_msg(str(exc))))
+            return
+        await self._drop_room_member(room, username)
+        await ws.send(dumps({"type": "room_ok", "room": room, "members": []}))
+
+    async def on_room_signal(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        try:
+            room = clean_room_id(msg.get("room"))
+        except ValueError as exc:
+            await ws.send(dumps(error_msg(str(exc))))
+            return
+        target = str(msg.get("to") or "")
+        kind = str(msg.get("kind") or "")
+        payload = msg.get("payload")
+        members = self.rooms.get(room) or set()
+        if (
+            kind not in SIGNAL_KINDS
+            or not isinstance(payload, dict)
+            or username not in members
+            or target not in members
+            or target == username
+        ):
+            await ws.send(dumps(error_msg("信令无效")))
+            return
+        if "text" in payload or "body" in payload or "chat" in payload:
+            await ws.send(dumps(error_msg("信令不能携带聊天内容")))
+            return
+        outgoing = dumps(
+            {
+                "type": "room_signal",
+                "room": room,
+                "from": username,
+                "to": target,
+                "kind": kind,
+                "payload": payload,
+            }
+        )
+        check_size(outgoing)
+        peer = self.online.get(target)
+        if peer is None:
+            await ws.send(dumps(error_msg("对方不在会议室")))
+            return
+        await peer.send(outgoing)
+        await ws.send(dumps({"type": "room_ok", "room": room}))
+
+    async def _broadcast_room(self, room: str, *, joined: str = "", left: str = "") -> None:
+        members = sorted(self.rooms.get(room) or [])
+        notice = dumps(
+            {
+                "type": "room_peer",
+                "room": room,
+                "members": members,
+                "joined": joined,
+                "left": left,
+            }
+        )
+        for name in members:
+            peer = self.online.get(name)
+            if peer is None:
+                continue
+            try:
+                await peer.send(notice)
+            except Exception:
+                self.online.pop(name, None)
+
+    async def _drop_room_member(self, room: str, username: str) -> None:
+        members = self.rooms.get(room)
+        if not members or username not in members:
+            return
+        members.discard(username)
+        if not members:
+            self.rooms.pop(room, None)
+            return
+        await self._broadcast_room(room, left=username)
+
+    async def _leave_rooms(self, username: str) -> None:
+        for room in list(self.rooms):
+            if username in self.rooms.get(room, set()):
+                await self._drop_room_member(room, username)
 
 
 async def run_server(host: str, port: int, db_path: str) -> None:

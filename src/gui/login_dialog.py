@@ -19,7 +19,7 @@ from src import PROJECT_NAME
 from src.endpoints import default_host, default_port
 from src.gui.engine_worker import ConnectionConfig
 from src.gui.icons import paint_icon
-from src.gui.theme import stylesheet
+from src.gui.theme import PALETTES, stylesheet, system_theme_name
 from src.gui.widgets import ui_font
 from src.paths import user_db_path
 
@@ -33,7 +33,9 @@ class _Logo(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#07C160"))
+        parent = self.parent()
+        theme = getattr(parent, "_theme", system_theme_name())
+        painter.setBrush(QColor(PALETTES[theme].accent))
         painter.drawRoundedRect(QRectF(0, 0, 64, 64), 14, 14)
         paint_icon(painter, "send", QRectF(18, 18, 28, 28), "#FFFFFF", self.devicePixelRatioF())
 
@@ -46,8 +48,12 @@ class LoginDialog(QDialog):
         self.setWindowTitle(PROJECT_NAME)
         self.setMinimumSize(420, 560)
         self.resize(480, 640)
-        self.setStyleSheet(stylesheet("wechat"))
+        self._theme = system_theme_name()
+        self.setStyleSheet(stylesheet(self._theme))
         self._port = default_port()
+        from PySide6.QtGui import QGuiApplication
+
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._follow_system)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -58,7 +64,8 @@ class LoginDialog(QDialog):
         card_layout.setContentsMargins(0, 0, 0, 0)
         card_layout.setSpacing(12)
 
-        card_layout.addWidget(_Logo(), alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.logo = _Logo()
+        card_layout.addWidget(self.logo, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         title = QLabel("TomChat")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -75,15 +82,15 @@ class LoginDialog(QDialog):
 
         self.username = QLineEdit()
         self.username.setPlaceholderText("用户名")
-        self.username.setFixedHeight(42)
+        self.username.setFixedHeight(32)
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setPlaceholderText("口令")
-        self.password.setFixedHeight(42)
+        self.password.setFixedHeight(32)
         self.confirm = QLineEdit()
         self.confirm.setEchoMode(QLineEdit.EchoMode.Password)
         self.confirm.setPlaceholderText("再输入一次口令")
-        self.confirm.setFixedHeight(42)
+        self.confirm.setFixedHeight(32)
         self.confirm.hide()
         reveal_row = QHBoxLayout()
         reveal_row.setContentsMargins(0, 0, 0, 0)
@@ -98,7 +105,7 @@ class LoginDialog(QDialog):
 
         self.host = QLineEdit(default_host())
         self.host.setPlaceholderText("地址")
-        self.host.setFixedHeight(42)
+        self.host.setFixedHeight(32)
         self.host.hide()
         self.server_toggle = QPushButton("连接设置")
         self.server_toggle.setObjectName("linkButton")
@@ -126,7 +133,7 @@ class LoginDialog(QDialog):
         self.connect_button = QPushButton("登录")
         self.connect_button.setObjectName("primary")
         self.connect_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.connect_button.setFixedHeight(42)
+        self.connect_button.setFixedHeight(32)
         self.connect_button.clicked.connect(self._submit)
         card_layout.addWidget(self.connect_button)
         self.mode_toggle = QPushButton("没有账号，去注册")
@@ -151,7 +158,7 @@ class LoginDialog(QDialog):
     def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#EDEDED"))
+        painter.fillRect(self.rect(), QColor(PALETTES[self._theme].bg))
         painter.end()
 
     def _toggle_mode(self) -> None:
@@ -231,4 +238,10 @@ class LoginDialog(QDialog):
     def set_error(self, text: str) -> None:
         self.set_busy(False)
         self.status.setText(text)
-        self.status.setStyleSheet("color:#FA5151")
+        self.status.setStyleSheet(f"color:{PALETTES[self._theme].danger}")
+
+    def _follow_system(self, _scheme: object = None) -> None:
+        self._theme = system_theme_name()
+        self.setStyleSheet(stylesheet(self._theme))
+        self.logo.update()
+        self.update()

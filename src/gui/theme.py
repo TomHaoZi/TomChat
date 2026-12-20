@@ -70,6 +70,92 @@ def _p(**kwargs: str | bool) -> Palette:
 
 
 PALETTES: dict[str, Palette] = {
+    "apple_light": _p(
+        name="apple_light",
+        light=True,
+        bg="#F2F2F7",
+        bg_nav="#F2F2F7",
+        bg_side="#FFFFFF",
+        bg_chat="#FFFFFF",
+        bg_header="#F9F9FB",
+        bg_composer="#F2F2F7",
+        bg_input="#E5E5EA",
+        bg_hover="#E5E5EA",
+        bg_selected="#D1D1D6",
+        bg_card="#FFFFFF",
+        bg_menu="#FFFFFF",
+        bubble_out="#0071EC",
+        bubble_in="#E9E9EB",
+        text="#000000",
+        text_out="#FFFFFF",
+        text_selected="#000000",
+        text_secondary="#57575C",
+        text_tertiary="#57575C",
+        meta_out="#FFFFFF",
+        meta_in="#57575C",
+        accent="#0071EC",
+        accent_hover="#0062CE",
+        accent_soft="#E8F1FC",
+        accent_text="#FFFFFF",
+        online="#248A3D",
+        danger="#D70015",
+        warning="#C93400",
+        warning_bg="#FFF4E5",
+        warning_text="#8A4B00",
+        danger_bg="#FDECEC",
+        danger_text="#A32020",
+        unread="#007AFF",
+        border="#C6C6C8",
+        hairline="#C6C6C8",
+        system_bg="#E5E5EA",
+        system_text="#3A3A3C",
+        security_bg="#FDECEC",
+        scroll="#AEAEB2",
+        overlay="#F2F2F7",
+    ),
+    "apple_dark": _p(
+        name="apple_dark",
+        light=False,
+        bg="#000000",
+        bg_nav="#1C1C1E",
+        bg_side="#1C1C1E",
+        bg_chat="#000000",
+        bg_header="#1C1C1E",
+        bg_composer="#1C1C1E",
+        bg_input="#2C2C2E",
+        bg_hover="#2C2C2E",
+        bg_selected="#3A3A3C",
+        bg_card="#1C1C1E",
+        bg_menu="#2C2C2E",
+        bubble_out="#0974DF",
+        bubble_in="#2C2C2E",
+        text="#FFFFFF",
+        text_out="#FFFFFF",
+        text_selected="#FFFFFF",
+        text_secondary="#AEAEB2",
+        text_tertiary="#AEAEB2",
+        meta_out="#FFFFFF",
+        meta_in="#AEAEB2",
+        accent="#0974DF",
+        accent_hover="#0A84FF",
+        accent_soft="#16324F",
+        accent_text="#FFFFFF",
+        online="#30D158",
+        danger="#FF453A",
+        warning="#FFD60A",
+        warning_bg="#3A2E10",
+        warning_text="#FFD60A",
+        danger_bg="#3A1515",
+        danger_text="#FF8A84",
+        unread="#0A84FF",
+        border="#38383A",
+        hairline="#38383A",
+        system_bg="#2C2C2E",
+        system_text="#EBEBF5",
+        security_bg="#3A1515",
+        scroll="#636366",
+        overlay="#000000",
+    ),
     "telegram": _p(
         name="telegram",
         light=False,
@@ -250,13 +336,29 @@ def next_theme(name: str) -> str:
     return THEME_ORDER[(index + 1) % len(THEME_ORDER)]
 
 
-def stylesheet(theme: Palette | str = "telegram") -> str:
-    palette = theme if isinstance(theme, Palette) else PALETTES.get(theme, PALETTES["telegram"])
+def system_theme_name() -> str:
+    try:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QGuiApplication
+
+        app = QGuiApplication.instance()
+        if app is not None and app.styleHints().colorScheme() == Qt.ColorScheme.Dark:
+            return "apple_dark"
+    except Exception:
+        pass
+    return "apple_light"
+
+
+def stylesheet(theme: Palette | str = "apple_light") -> str:
+    palette = theme if isinstance(theme, Palette) else PALETTES.get(theme, PALETTES["apple_light"])
     p = palette
+    link = "#0062CE" if p.light else "#64B5FF"
+    if p.name not in {"apple_light", "apple_dark"}:
+        link = p.accent
     return f"""
     * {{
         font-family: {FONT_QSS};
-        font-size: 15px;
+        font-size: 13px;
         color: {p.text};
         outline: none;
     }}
@@ -333,7 +435,7 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
         background: transparent;
     }}
     QLabel#name {{
-        font-size: 15px;
+        font-size: 13px;
         font-weight: 600;
         color: {p.text};
         background: transparent;
@@ -351,21 +453,22 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     QLabel#section {{
         font-size: 14px;
         font-weight: 600;
-        color: {p.accent};
+        color: {link};
         background: transparent;
         padding-top: 12px;
     }}
     QLabel#link {{
-        font-size: 15px;
+        font-size: 13px;
         font-weight: 600;
-        color: {p.accent};
+        color: {link};
         background: transparent;
     }}
     QLineEdit, QSpinBox, QTextEdit#search {{
         background: {p.bg_input};
         border: none;
         border-radius: 10px;
-        padding: 8px 12px;
+        padding: 6px 10px;
+        min-height: 28px;
         selection-background-color: {p.accent};
         selection-color: {p.accent_text};
     }}
@@ -408,7 +511,7 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     }}
     QPushButton {{
         background: transparent;
-        color: {p.accent};
+        color: {link};
         border: none;
         border-radius: 6px;
         padding: 4px 8px;
@@ -422,8 +525,9 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
         background: {p.accent};
         color: {p.accent_text};
         border-radius: 10px;
-        padding: 8px 16px;
-        font-size: 15px;
+        padding: 6px 16px;
+        min-height: 28px;
+        font-size: 13px;
         font-weight: 600;
     }}
     QPushButton#primary:hover {{
@@ -435,7 +539,7 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     }}
     QPushButton#ghost {{
         background: transparent;
-        color: {p.accent};
+        color: {link};
         border-radius: 6px;
         padding: 4px 8px;
     }}
@@ -466,7 +570,7 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
         max-width: 36px;
         min-height: 36px;
         max-height: 36px;
-        font-size: 15px;
+        font-size: 13px;
         font-weight: 600;
     }}
     QPushButton#chip:hover {{
@@ -580,7 +684,7 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     }}
     QPushButton#linkButton {{
         background: transparent;
-        color: {p.accent};
+        color: {link};
         border: none;
         padding: 0;
         font-size: 13px;

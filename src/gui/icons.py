@@ -10,6 +10,13 @@ _PATHS: dict[str, str] = {
     "chat": (
         '<path d="M21 12a8.5 8.5 0 0 1-8.5 8.5c-1.2 0-2.3-.2-3.4-.7L4 21l1.3-4.6A8.5 8.5 0 1 1 21 12z"/>'
     ),
+    "room": (
+        '<path d="M8 10h8"/>'
+        '<path d="M8 14h5"/>'
+        '<rect x="3" y="5" width="18" height="14" rx="3"/>'
+        '<path d="M8 19v2"/>'
+        '<path d="M16 19v2"/>'
+    ),
     "contacts": (
         '<path d="M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2"/>'
         '<circle cx="9.5" cy="7" r="3"/>'
