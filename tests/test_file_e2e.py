@@ -1,4 +1,4 @@
-"""联网：密文上传、群隔离、篡改、离线下载和失败重试。"""
+"""联网：纯直传、群隔离、篡改、离线等待和失败重试。"""
 
 from __future__ import annotations
 
@@ -13,13 +13,12 @@ import websockets
 from src.attachments import (
     FILE_PLAIN_CHUNK,
     MAX_FILE_BYTES,
-    AttachmentError,
     attachment_root,
     parse_history_body,
 )
 from src.client import ChatEngine, handle_line
 from src.double_ratchet import GCMError, RatchetError, RatchetState, decrypt
-from src.protocol import MAX_BLOB_FRAME, MAX_WS_MESSAGE, ProtocolError, decode_ratchet_payload, dumps
+from src.protocol import MAX_WS_MESSAGE, ProtocolError, decode_ratchet_payload, dumps
 from src.server import ChatServer
 from src.store import ServerStore
 from tests.test_e2e import accept_group, engine, make_friends, wait_pred
@@ -27,9 +26,7 @@ from tests.test_e2e import accept_group, engine, make_friends, wait_pred
 MARKER = "明文标记-不应出现在服务器-7f3a".encode() + b"\x00photo"
 
 
-def test_file_upload_group_tamper_offline_and_retry(tmp_path: Path) -> None:
-    import asyncio
-
+def test_file_direct_group_tamper_offline_and_retry(tmp_path: Path) -> None:
     asyncio.run(_all(tmp_path))
 
 
@@ -39,7 +36,7 @@ async def _all(tmp_path: Path) -> None:
     log_buffer = _capture_server_log()
     try:
         async with websockets.serve(
-            server.handler, "127.0.0.1", 0, max_size=MAX_BLOB_FRAME, compression=None
+            server.handler, "127.0.0.1", 0, max_size=MAX_WS_MESSAGE, compression=None
         ) as srv:
             uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
             alice = engine(tmp_path, "alice")
@@ -62,7 +59,7 @@ async def _all(tmp_path: Path) -> None:
             await dave.close()
 
         async with websockets.serve(
-            server.handler, "127.0.0.1", 0, max_size=MAX_BLOB_FRAME, compression=None
+            server.handler, "127.0.0.1", 0, max_size=MAX_WS_MESSAGE, compression=None
         ) as srv:
             uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
             await _offline_tamper_and_delivery(tmp_path, store, uri, server)
@@ -169,6 +166,26 @@ async def _group_isolation(server, alice, bob, carol) -> None:
     probe = RatchetState.from_record(carol.sessions["alice"].to_record())
     with pytest.raises((GCMError, RatchetError)):
         decrypt(probe, message)
+    frames.clear()
+    await carol.drop_connection()
+    await wait_pred(alice, lambda _: "carol" not in alice.online_users)
+    path = alice.store.path.parent / "snapshot.bin"
+    path.write_bytes(plain)
+    await alice.send_file(str(path), group="文件组", local_id="partial-group")
+    job = alice.store.load_file_job("partial-group")
+    assert job["received_by"] == ["bob"] and job["waiting"] and not job["uploaded"]
+    path.write_bytes(b"changed after sending")
+    retried = asyncio.Event()
+    alice.on_file_retry = lambda job, error: retried.set() if job == "partial-group" and not error else None
+    await carol.connect(alice._uri)
+    await asyncio.wait_for(retried.wait(), 5)
+    alice.on_file_retry = None
+    job = alice.store.load_file_job("partial-group")
+    assert job["uploaded"] and job["received_by"] == ["bob", "carol"]
+    for recipient in (bob, carol):
+        item = await wait_pred(recipient, lambda incoming: incoming.kind == "file")
+        assert Path(item.attachment["path"]).read_bytes() == plain
+    assert [f["to"] for f in frames if f["payload"].get("kind") == "file"] == ["bob", "carol"]
     server.on_envelope = original
 
 
@@ -280,56 +297,61 @@ async def _offline_tamper_and_delivery(
     await dave.connect(uri)
     good = b"offline-ok-plain"
     swapped = b"A" * FILE_PLAIN_CHUNK + b"B" * FILE_PLAIN_CHUNK
-    held: list[dict] = []
+    traffic: list[str] = []
+    dispatch = server.dispatch
 
-    async def hold(record: dict) -> None:
-        held.append(record)
+    async def capture(ws, username, msg):
+        traffic.append(msg["type"])
+        return await dispatch(ws, username, msg)
 
+    server.dispatch = capture
+    retried = asyncio.Event()
+    alice.on_file_retry = lambda job, error: retried.set() if job == "later-job" and not error else None
+    await alice.send_file(data=good, filename="later.bin", peer="bob", local_id="later-job")
+    job = alice.store.load_file_job("later-job")
+    assert job["waiting"] and not job["uploaded"] and not job["enveloped"]
+    assert any(row[0] == "later-job" and row[3] == "sending" for row in alice.store.pending_message_statuses())
     bob = ChatEngine.open("bob", "password123", str(tmp_path / "bob.db"))
     await bob.connect(uri)
-    bob._accept_incoming = hold  # type: ignore[method-assign]
-    await alice.send_file(data=swapped, filename="swap.bin", peer="bob", local_id="swap-job")
-    await alice.send_file(data=MARKER, filename="flip.bin", peer="bob", local_id="flip-job")
-    await alice.send_file(data=good, filename="later.bin", peer="bob", local_id="later-job")
-    import asyncio
-
-    for _ in range(50):
-        if len(held) >= 3:
-            break
-        await asyncio.sleep(0.05)
-    assert len(held) == 3
-    swap_id = alice.store.load_file_job("swap-job")["meta"]["id"]
-    first = server.relay_chunk(swap_id, 0)
-    second = server.relay_chunk(swap_id, 1)
-    assert first is not None and second is not None and first != second
-    server.relay_put_chunk(swap_id, 0, second)
-    server.relay_put_chunk(swap_id, 1, first)
-    flip_id = alice.store.load_file_job("flip-job")["meta"]["id"]
-    chunk = bytearray(server.relay_chunk(flip_id, 0) or b"")
-    chunk[0] ^= 0x5A
-    server.relay_put_chunk(flip_id, 0, bytes(chunk))
-    raw_db = Path(store.path).read_bytes()
-    assert MARKER not in raw_db
-    assert good not in raw_db
-    blob_root = Path(store.path).parent / "server.blobs"
-    assert not blob_root.exists() or not any(blob_root.rglob("*"))
-    with pytest.raises(ProtocolError, match="无权下载"):
-        await dave.request({"type": "blob_fetch", "id": flip_id, "idx": 0}, "blob_fetch_ok")
-    await dave.close()
-    errors = 0
-    for record in held:
-        try:
-            await ChatEngine._accept_incoming(bob, record)
-        except AttachmentError:
-            errors += 1
-    assert errors == 2
-    received = await wait_pred(
-        bob,
-        lambda incoming: incoming.kind == "file"
-        and bool(incoming.attachment)
-        and incoming.attachment.get("name") == "later.bin",
-    )
+    received = await wait_pred(bob, lambda item: item.kind == "file")
     assert Path(received.attachment["path"]).read_bytes() == good
+    await asyncio.wait_for(retried.wait(), 3)
+    assert alice.store.load_file_job("later-job")["received_by"] == ["bob"]
+    assert not any(row[0] == "later-job" for row in alice.store.pending_message_statuses())
+
+    reader = alice._cipher_reader
+
+    def damaged_reader(record):
+        read = reader(record)
+
+        def tamper(index):
+            if record["local_id"] == "swap-job":
+                return read(1 - index)
+            chunk = bytearray(read(index))
+            chunk[0] ^= 0x5A
+            return bytes(chunk)
+
+        tamper.close = read.close
+        return tamper
+
+    alice._cipher_reader = damaged_reader
+    try:
+        for ident, data in (("swap", swapped), ("flip", MARKER)):
+            with pytest.raises(ProtocolError, match="直传未确认"):
+                await alice.send_file(data=data, filename=ident + ".bin", peer="bob", local_id=ident + "-job")
+            await wait_pred(bob, lambda item: item.kind == "file_abort")
+            assert not alice.store.load_file_job(ident + "-job")["uploaded"]
+    finally:
+        alice._cipher_reader = reader
+    raw_db = Path(store.path).read_bytes()
+    assert MARKER not in raw_db and good not in raw_db
+    assert not (tmp_path / "server.blobs").exists()
+    assert not any(typ.startswith("blob_") for typ in traffic)
+    assert server.store.conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 0
+    for typ in ("blob_begin", "blob_chunk", "blob_finish", "blob_fetch", "blob_done"):
+        with pytest.raises(ProtocolError, match="仅支持 P2P"):
+            await dave.request({"type": typ, "id": job["meta"]["id"], "idx": 0})
+    await dave.close()
     rows = bob.store.get_history("dm:alice")
     parsed = [parse_history_body(body) for _sender, body, _ts in rows]
     names = [item["name"] for item in parsed if item]
@@ -339,6 +361,10 @@ async def _offline_tamper_and_delivery(
     assert not list(root.rglob("*.part"))
     assert not list(root.rglob("swap.bin"))
     assert not list(root.rglob("flip.bin"))
+    await alice.send_file(local_id="flip-job", peer="bob")
+    recovered = await wait_pred(bob, lambda item: item.kind == "file")
+    assert Path(recovered.attachment["path"]).read_bytes() == MARKER
+    assert sum("flip.bin" in body for _, body, _ in bob.store.get_history("dm:alice")) == 1
     await alice.close()
     await bob.close()
 
@@ -351,7 +377,7 @@ async def _file_then_text(tmp_path: Path) -> None:
     store = ServerStore(tmp_path / "server.db")
     server = ChatServer(store)
     async with websockets.serve(
-        server.handler, "127.0.0.1", 0, max_size=MAX_BLOB_FRAME, compression=None
+        server.handler, "127.0.0.1", 0, max_size=MAX_WS_MESSAGE, compression=None
     ) as srv:
         uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
         alice = engine(tmp_path, "alice")
@@ -389,3 +415,64 @@ async def _file_then_text(tmp_path: Path) -> None:
         await alice.wait_outgoing_file("order-1")
         await alice.close()
         await bob.close()
+
+
+def test_blocked_direct_never_relays_and_windows_binary_retry(tmp_path, monkeypatch):
+    import os
+    from src.direct_file import DirectFileOffer
+
+    async def scenario():
+        server = ChatServer(ServerStore(tmp_path / "server.db"))
+        dispatch = server.dispatch
+        traffic = []
+
+        async def capture(ws, username, msg):
+            traffic.append(msg["type"])
+            return await dispatch(ws, username, msg)
+
+        server.dispatch = capture
+        async with websockets.serve(server.handler, "127.0.0.1", 0, max_size=MAX_WS_MESSAGE) as srv:
+            uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
+            alice = engine(tmp_path, "alice")
+            bob = engine(tmp_path, "bob")
+            await alice.connect(uri)
+            await bob.connect(uri)
+            await make_friends(alice, bob)
+            raw = bytes(range(256)) * 8193 + b"\r\n\x1a\x00"
+            original = DirectFileOffer.info
+            waiting = DirectFileOffer.wait_for
+
+            def blocked(self):
+                return dict(original(self), tcp=["127.0.0.1:1"], udp=[])
+
+            async def short_wait(self, recipients):
+                return await waiting(self, recipients, grace=0.4)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(DirectFileOffer, "info", blocked)
+                patch.setattr(DirectFileOffer, "wait_for", short_wait)
+                with pytest.raises(ProtocolError, match="直传未确认"):
+                    await alice.send_file(data=raw, filename="CON .bin", peer="bob", local_id="blocked")
+                await wait_pred(bob, lambda item: item.kind == "file_abort")
+                assert not alice._direct_offers and not bob._direct_pulls
+                assert not list(attachment_root(bob.store.path).rglob("*.part"))
+            sent, received = [], []
+            alice.on_file_progress = lambda _, done, total: sent.append((done, total))
+            bob.on_file_progress = lambda _, done, total: received.append((done, total))
+            with monkeypatch.context() as patch:
+                patch.delattr(os, "pread", raising=False)
+                patch.delattr(os, "pwrite", raising=False)
+                await alice.send_file(peer="bob", local_id="blocked")
+                item = await wait_pred(bob, lambda item: item.kind == "file")
+                path = Path(item.attachment["path"])
+                assert path.name.startswith("_") and path.read_bytes() == raw
+                await alice.send_file(data=raw, filename="跨平台.mp4", peer="bob")
+                video = await wait_pred(bob, lambda item: item.kind == "file")
+                assert Path(await bob.materialize_video(video.attachment["id"])).read_bytes() == raw
+            for updates in (sent, received):
+                assert len(updates) >= 4 and updates[-1] == (len(raw), len(raw))
+            assert not any(typ.startswith("blob_") for typ in traffic)
+            await alice.close()
+            await bob.close()
+
+    asyncio.run(scenario())

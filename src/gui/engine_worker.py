@@ -47,7 +47,7 @@ class EngineWorker(QThread):
     historyReady = Signal(str, object)
     searchReady = Signal(object)
     messageState = Signal(str, str, str)
-    fileProgress = Signal(str, int, int)
+    fileProgress = Signal(str, "qlonglong", "qlonglong")
     actionResult = Signal(str, bool, object)
     connectionChanged = Signal(bool, str)
     fatalError = Signal(str)
@@ -199,6 +199,7 @@ class EngineWorker(QThread):
                 self._discard_db(db_path)
             raise
         engine.on_file_progress = self._emit_file_progress
+        engine.on_file_retry = self._on_file_retry
         engine.on_call = self._emit_call_state
         engine.on_call_audio = self._emit_call_audio
         engine.on_call_video = self._emit_call_video
@@ -224,6 +225,13 @@ class EngineWorker(QThread):
         outbox_after = set(engine.store.list_outbox_peers())
         for local_id, conv, _body, state, _ts in engine.store.pending_message_statuses():
             if state != "sending":
+                continue
+            job = engine.store.load_file_job(local_id)
+            if job is not None:
+                if job.get("uploaded"):
+                    engine.store.update_message_status(local_id, "accepted")
+                elif not job.get("waiting") and not engine.outgoing_file_pending(local_id):
+                    engine.store.update_message_status(local_id, "failed")
                 continue
             peer = split_dm_conv(conv)[0] if conv.startswith("dm:") else None
             recovered = (
@@ -367,21 +375,47 @@ class EngineWorker(QThread):
 
     async def _pump_commands(self) -> None:
         assert self._commands is not None
-        while True:
-            action, payload = await self._commands.get()
-            if action == "stop":
-                self._stopping = True
-                return
+        queues: dict[str, asyncio.Queue] = {}
+        workers: set[asyncio.Task] = set()
+
+        async def send_queue(conv: str, queue: asyncio.Queue) -> None:
+            # 同一会话仍先发文件信封再发文字，准备大文件不阻塞其它会话或界面命令。
             try:
-                await self._handle(action, payload)
-            except Exception as exc:
+                while not queue.empty():
+                    action, payload = queue.get_nowait()
+                    try:
+                        await self._handle(action, payload)
+                    except Exception as exc:
+                        local_id = str(payload.get("local_id", ""))
+                        if self.engine is not None:
+                            self.engine.store.update_message_status(local_id, "failed")
+                        self.messageState.emit(local_id, "failed", str(exc))
+            finally:
+                queues.pop(conv, None)
+
+        try:
+            while True:
+                action, payload = await self._commands.get()
+                if action == "stop":
+                    self._stopping = True
+                    return
                 if action in {"send", "send_file", "send_voice"}:
-                    local_id = str(payload.get("local_id", ""))
-                    if self.engine is not None:
-                        self.engine.store.update_message_status(local_id, "failed")
-                    self.messageState.emit(local_id, "failed", str(exc))
-                else:
+                    conv = str(payload.get("conv", ""))
+                    if conv not in queues:
+                        queues[conv] = asyncio.Queue()
+                        task = asyncio.create_task(send_queue(conv, queues[conv]))
+                        workers.add(task)
+                        task.add_done_callback(workers.discard)
+                    queues[conv].put_nowait((action, payload))
+                    continue
+                try:
+                    await self._handle(action, payload)
+                except Exception as exc:
                     self.actionResult.emit(action, False, str(exc))
+        finally:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
 
     async def _handle(self, action: str, payload: dict[str, Any]) -> None:
         assert self.engine is not None
@@ -730,9 +764,24 @@ class EngineWorker(QThread):
             return
         self._accept_sent_file("send_voice", local_id, conv, history)
 
+    def _on_file_retry(self, local_id: str, error: str) -> None:
+        if self.engine is None:
+            return
+        job = self.engine.store.load_file_job(local_id)
+        if error:
+            self.engine.store.update_message_status(local_id, "failed")
+            self.messageState.emit(local_id, "failed", error)
+        elif job is not None:
+            action = "send_voice" if job.get("voice") else "send_file"
+            self._accept_sent_file(action, local_id, job["conv"], job["history"])
+
     def _accept_sent_file(self, action: str, local_id: str, conv: str, history: object) -> None:
         assert self.engine is not None
         engine = self.engine
+        job = engine.store.load_file_job(local_id)
+        if job and not job.get("uploaded"):
+            self.snapshot.emit(self._snapshot())
+            return
         engine.store.update_message_status(local_id, "accepted")
         self.messageState.emit(local_id, "accepted", "")
         view = attachment_view(engine.store.path, history) if isinstance(history, str) else None

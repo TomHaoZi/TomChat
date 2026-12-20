@@ -982,6 +982,7 @@ class ChatController(QObject):
             self.toast.emit(f"发送失败：{error}" if error else "发送失败", True)
 
     @Slot(str, int, int)
+    @Slot(str, "qlonglong", "qlonglong")
     def on_file_progress(self, local_id: str, done: int, total: int) -> None:
         item = self._find(local_id)
         if item is None or total <= 0:

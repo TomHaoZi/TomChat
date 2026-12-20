@@ -119,7 +119,6 @@ from src.prekeys import (
     verify_spk,
 )
 from src.protocol import (
-    MAX_BLOB_FRAME,
     ProtocolError,
     b64d,
     b64e,
@@ -132,8 +131,6 @@ from src.protocol import (
     fingerprint,
     fingerprint_short,
     loads,
-    pack_blob_frame,
-    unpack_blob_frame,
     validate_username,
 )
 from src.store import ClientStore, open_identity_backup, seal_identity_backup
@@ -150,8 +147,6 @@ from src.x3dh import (
 
 console = Console()
 log = logging.getLogger("tomchat.client")
-CHUNK_WINDOW = 8
-BLOB_TIMEOUT = 120.0
 IMAGE_PREVIEW_LIMIT = 12 * 1024 * 1024
 
 
@@ -166,7 +161,7 @@ def _clean_file_peer(raw: object) -> dict[str, Any]:
     except ValueError as exc:
         raise ValueError from exc
     udp = clean_peer_candidates(raw.get("udp"))
-    if not udp:
+    if not udp and "direct" not in raw:
         raise ValueError
     direct = None
     if "direct" in raw:
@@ -260,14 +255,18 @@ class ChatEngine:
     ws: Any = None
     _waiters: dict[str, asyncio.Future] = field(default_factory=dict)
     _incoming_raw: asyncio.Queue = field(default_factory=asyncio.Queue)
-    _tasks: list[asyncio.Task] = field(default_factory=list)
+    _tasks: set[asyncio.Task] = field(default_factory=set)
     _dropping: bool = False
     _peer_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
-    _incoming_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _receiving_files: dict[str, dict[str, Any]] = field(default_factory=dict)
     _incoming_done: set[str] = field(default_factory=set)
     _outgoing_files: dict[str, asyncio.Task] = field(default_factory=dict)
-    _direct_offers: dict[str, tuple[DirectFileOffer, list[str]]] = field(default_factory=dict)
-    _direct_pulls: dict[str, DirectFilePull] = field(default_factory=dict)
+    _direct_offers: dict[tuple[str, str], DirectFileOffer] = field(default_factory=dict)
+    _direct_pulls: dict[tuple[str, str], DirectFilePull] = field(default_factory=dict)
+    _file_progress: dict[str, float] = field(default_factory=dict)
+    _sending_files: set[str] = field(default_factory=set)
+    _waiting_files: set[str] = field(default_factory=set)
+    on_file_retry: Any = None
     on_file_progress: Any = None
     on_call: Any = None
     on_call_audio: Any = None
@@ -350,9 +349,9 @@ class ChatEngine:
             )
         return f"用户 {self.username} | 未选择会话 | {self.last_error or '就绪'}"
 
-    async def send_json(self, obj: dict[str, Any], *, blob: bool = False) -> None:
+    async def send_json(self, obj: dict[str, Any]) -> None:
         raw = dumps(obj)
-        check_size(raw, MAX_BLOB_FRAME if blob else None)
+        check_size(raw)
         await self.ws.send(raw)
 
     def _arm(self, request_id: str) -> asyncio.Future:
@@ -369,22 +368,18 @@ class ChatEngine:
         obj: dict[str, Any],
         *expect: str,
         timeout: float | None = None,
-        blob: bool | None = None,
     ) -> dict[str, Any]:
         if not self.connected and obj.get("type") not in {"register", "login"}:
             raise ProtocolError("连接已断开")
         request_id = uuid.uuid4().hex
         request_obj = dict(obj)
         request_obj["request_id"] = request_id
-        kind = str(request_obj.get("type") or "")
-        if blob is None:
-            blob = kind == "blob_chunk"
         if timeout is None:
-            timeout = BLOB_TIMEOUT if kind.startswith("blob_") else 15
+            timeout = 15
         fut = self._arm(request_id)
         try:
             async with self._send_lock:
-                await self.send_json(request_obj, blob=blob)
+                await self.send_json(request_obj)
             result = await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._disarm(request_id)
@@ -394,11 +389,9 @@ class ChatEngine:
             raise ProtocolError(f"响应类型错误：{result.get('type')}")
         return result
 
-    def _chunk_window(self) -> int:
-        # 免费穿透并发多帧时容易限速断开。公网一次只传一块。
-        if str(getattr(self, "_uri", "")).startswith("wss://"):
-            return 1
-        return CHUNK_WINDOW
+    def _track(self, task: asyncio.Task) -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def drop_connection(self) -> None:
         """关掉当前连接，保留本地资料，方便改试下一个地址。"""
@@ -416,6 +409,9 @@ class ChatEngine:
                 pass
             self.ws = None
         self.connected = False
+        self._outgoing_files.clear()
+        self._receiving_files.clear()
+        self._sending_files.clear()
         self._dropping = False
 
     async def connect(self, uri: str, intent: str = "auto", *, defer_sync: bool = False) -> None:
@@ -426,8 +422,9 @@ class ChatEngine:
         self.ws = await websockets.connect(uri, **connect_kwargs())
         tune_tcp(self.ws)
         self.connected = True
-        self._tasks.append(asyncio.create_task(self._reader()))
-        self._tasks.append(asyncio.create_task(self._processor()))
+        self._waiting_files = {job["local_id"] for job in self.store.list_file_jobs() if job.get("waiting")}
+        self._track(asyncio.create_task(self._reader()))
+        self._track(asyncio.create_task(self._processor()))
         registered = self.store.load_peer("__registered__")
         if intent == "login":
             if not registered:
@@ -471,7 +468,7 @@ class ChatEngine:
         except Exception:
             self.last_error = "好友将在下次同步"
         if defer_sync:
-            self._tasks.append(asyncio.create_task(self._sync_after_login()))
+            self._track(asyncio.create_task(self._sync_after_login()))
             return
         await self._sync_after_login()
 
@@ -481,14 +478,6 @@ class ChatEngine:
 
     async def _sync_after_login(self) -> None:
         await self._retry_outboxes()
-        try:
-            await self._retry_incoming_files()
-        except Exception:
-            self.last_error = "文件下载将在下次连接重试"
-        try:
-            await self._retry_waiting_files()
-        except Exception:
-            self.last_error = "未送出的文件将在对方上线后重试"
         try:
             await self._retry_pending_prekeys()
             await self._ensure_local_prekey_pools()
@@ -533,8 +522,16 @@ class ChatEngine:
 
     def _progress(self, local_id: str, done: int, total: int) -> None:
         callback = self.on_file_progress
-        if callback is not None:
-            callback(local_id, done, total)
+        if callback is None:
+            return
+        now = time.monotonic()
+        if done < total:
+            if now - self._file_progress.get(local_id, -1) < 0.075:
+                return
+            self._file_progress[local_id] = now
+        else:
+            self._file_progress.pop(local_id, None)
+        callback(local_id, done, total)
 
     async def _retry_pending_prekeys(self) -> None:
         pending = self.store.load_pending_prekeys()
@@ -683,21 +680,6 @@ class ChatEngine:
                 await self.inbox.put(Incoming("系统", "连接断开", None, "sys", "连接断开"))
 
     async def _on_binary(self, data: bytes) -> None:
-        frame = unpack_blob_frame(data)
-        if frame is not None:
-            _kind, request_id, file_id, index, blob = frame
-            waiter = self._waiters.get(request_id)
-            if waiter is not None and not waiter.done():
-                waiter.set_result(
-                    {
-                        "type": "blob_fetch_ok",
-                        "id": file_id,
-                        "idx": index,
-                        "_bin": blob,
-                        "request_id": request_id,
-                    }
-                )
-            return
         call = unpack_call_frame(data)
         if call is not None:
             await self._on_call_media(call)
@@ -724,7 +706,8 @@ class ChatEngine:
         elif typ == "presence":
             self.online_users = set(msg.get("online") or [])
             await self.inbox.put(Incoming("", "", None, "presence"))
-            await self._retry_waiting_files()
+            if self._waiting_files:
+                self._track(asyncio.create_task(self._retry_waiting_files()))
         elif typ == "social_update":
             self._apply_social(msg)
             await self.inbox.put(Incoming("系统", "", None, "social"))
@@ -1624,10 +1607,12 @@ class ChatEngine:
         voice: dict | None = None,
         until_offered: bool = False,
     ) -> str:
-        """上传一份密文，再给每个收件人发一封带文件钥匙的棘轮信封。"""
+        """服务器只转发加密信令。每个收件人独立直连、确认和重试。"""
         if not isinstance(caption, str) or len(caption) > 2000:
             raise ProtocolError("附件说明过长")
         local_id = local_id or uuid.uuid4().hex
+        if local_id in self._sending_files:
+            raise ProtocolError("文件正在直传")
         gstate = None
         thread: str | None = None
         thread_title: str | None = None
@@ -1675,81 +1660,116 @@ class ChatEngine:
         else:
             recipients = list(record["recipients"])
             conv_key = str(record["conv"])
-            target_group = record.get("group")
+        if record.get("uploaded"):
+            return str(record["history"])
+        await self._ensure_file_digest(record)
+        meta = meta_from_dict(record["meta"])
         if record.get("media") or record.get("sealed"):
-            blob = str(record["meta"]["id"])
-            self.store.save_media_meta(blob, dict(record["meta"]))
-            self.store.save_file_cache(blob, dict(record["meta"]))
-        if not record.get("uploaded"):
-            await self._ensure_file_digest(record)
-            if record.get("media") or record.get("sealed"):
-                blob = str(record["meta"]["id"])
-                self.store.save_media_meta(blob, dict(record["meta"]))
-                self.store.save_file_cache(blob, dict(record["meta"]))
-        if not record.get("history") or record["meta"].get("sha256"):
-            record["history"] = self._file_history_body(record)
-        self.store.save_file_job(local_id, record)
-        self.store.save_message_status(local_id, conv_key, str(record["history"]), "sending")
+            self.store.save_media_meta(meta.file_id.hex(), dict(record["meta"]))
+            self.store.save_file_cache(meta.file_id.hex(), dict(record["meta"]))
+        record["history"] = self._file_history_body(record)
+        self.store.save_message_status(local_id, conv_key, record["history"], "sending")
         if not record.get("logged"):
-            self.store.add_history(conv_key, self.username, str(record["history"]))
+            self.store.add_history(conv_key, self.username, record["history"])
             record["logged"] = True
-            self.store.save_file_job(local_id, record)
-        offer: DirectFileOffer | None = None
-        handed_off = False
-        try:
-            peer_online = any(name in self.online_users for name in recipients)
-            if not record.get("uploaded") and not peer_online:
-                try:
-                    await self._upload_file(record)
-                except ProtocolError as exc:
-                    if "对方不在线" not in str(exc):
-                        raise
-                    record["waiting"] = True
-                    self.store.save_file_job(local_id, record)
-                    if not record.get("logged_wait"):
-                        self.store.add_history(conv_key, "系统", "对方不在线，文件会在对方上线后发送")
-                        record["logged_wait"] = True
-                        self.store.save_file_job(local_id, record)
-                    return "对方不在线，文件会在对方上线后发送"
-                record["uploaded"] = True
-                record["waiting"] = False
-                self.store.save_file_job(local_id, record)
-            if not record.get("uploaded"):
-                offer = DirectFileOffer(
-                    bytes.fromhex(str(record["meta"]["id"])),
-                    meta_from_dict(record["meta"]).key,
-                    int(record["meta"]["chunks"]),
-                    self._cipher_reader(record),
-                )
-                await offer.start()
-                record["direct"] = offer.info()
-                self._watch_file_offer(offer, recipients)
-                self.store.save_file_job(local_id, record)
-            delivered = 0
+        done = record.setdefault("received_by", [])
+        pending = [name for name in recipients if name not in done]
+        online = [name for name in pending if name in self.online_users]
+        record["waiting"] = len(online) < len(pending)
+        if record["waiting"] and not record.get("logged_wait"):
+            self.store.add_history(conv_key, "系统", "文件留在本机，双方在线后自动直传")
+            record["logged_wait"] = True
+        if record["waiting"]:
+            self._waiting_files.add(local_id)
+        else:
+            self._waiting_files.discard(local_id)
+        self.store.save_file_job(local_id, record)
+        if not online:
+            return "等待对方上线后直传"
+
+        self._sending_files.add(local_id)
+        offered = asyncio.Event()
+        task = asyncio.create_task(self._send_direct_files(record, online, offered))
+        self._track(task)
+        if not until_offered:
+            return await task
+        self._outgoing_files[local_id] = task
+        task.add_done_callback(lambda _: offered.set())
+        await offered.wait()
+        if task.done():
+            await self.wait_outgoing_file(local_id)
+        return str(record["history"])
+
+    async def _send_direct_files(self, record: dict, peers: list[str], offered: asyncio.Event) -> str:
+        local_id = record["local_id"]
+        meta = meta_from_dict(record["meta"])
+        size = max(meta.size, 1)
+        stride = plain_chunk_size(meta.size, meta.chunks)
+        progress = dict.fromkeys(peers, 0)
+        announcing = set(peers)
+
+        async def send(peer: str) -> None:
+            # 每个收件人使用独立端口，UDP 回执不会互相抢读。
+            offer = DirectFileOffer(meta.file_id, meta.key, meta.chunks, self._cipher_reader(record))
+            key = (meta.file_id.hex(), peer)
+            self._direct_offers[key] = offer
+
+            def advanced(count: int) -> None:
+                progress[peer] = min(size, count * stride)
+                self._progress(local_id, min(size - 1, sum(progress.values()) // len(peers)), size)
+
             try:
-                for other in recipients:
-                    await self._deliver_file_envelope(other, record)
-                    delivered += 1
-            except Exception:
-                if target_group:
-                    self.store.add_history(
-                        conv_key,
-                        "系统",
-                        f"文件仅送达 {delivered}/{len(recipients)} 人，可稍后重试",
-                    )
-                raise
-            # 信封先发出去，后面的文字才不会抢在文件前面。字节继续在后台传。
-            if until_offered and not record.get("uploaded"):
-                task = asyncio.create_task(self._finish_outgoing_file(local_id, record, offer))
-                self._tasks.append(task)
-                self._outgoing_files[local_id] = task
-                handed_off = True
-                offer = None
-                return str(record["history"])
-            return await self._finish_outgoing_file(local_id, record, offer, close_offer=False)
+                offer.on_progress = advanced
+                await offer.start()
+                info = offer.info()
+                if peer in record["enveloped"]:
+                    # 旧信封可能还在发件箱，重试只刷新监听地址，不再生成文件消息。
+                    await self._send_file_peer(peer, meta.file_id, info["udp"], info, group=record.get("group"))
+                else:
+                    await self._deliver_file_envelope(peer, record, info)
+                announcing.discard(peer)
+                if not announcing:
+                    offered.set()
+                offer.on_mapped = lambda _: self._signal_file_peer(peer, meta.file_id, offer.info(), record.get("group"))
+                if not await offer.wait_for(1):
+                    raise ProtocolError("P2P 直传未确认，请检查双方网络及防火墙后重试")
+                record["received_by"].append(peer)
+                self.store.save_file_job(local_id, record)
+            finally:
+                announcing.discard(peer)
+                if not announcing:
+                    offered.set()
+                self._direct_offers.pop(key, None)
+                try:
+                    await offer.close()
+                finally:
+                    offer.read_chunk.close()
+
+        try:
+            results = await asyncio.gather(*(send(peer) for peer in peers), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            record["uploaded"] = len(record["received_by"]) == len(record["recipients"])
+            self.store.save_file_job(local_id, record)
+            if record["uploaded"]:
+                self.store.update_message_status(local_id, "accepted")
+                self._progress(local_id, size, size)
+            elif (set(record["recipients"]) - set(record["received_by"])) & self.online_users:
+                # 上线事件可能恰好发生在群里另一位成员接收文件期间。
+                self._track(asyncio.create_task(self._retry_waiting_files()))
+            return record["history"]
+        except asyncio.CancelledError:
+            record["waiting"] = True
+            self.store.save_file_job(local_id, record)
+            raise
+        except Exception:
+            self.store.update_message_status(local_id, "failed")
+            raise
         finally:
-            if offer is not None and not handed_off:
-                await self._close_file_offer(offer)
+            offered.set()
+            self._file_progress.pop(local_id, None)
+            self._sending_files.discard(local_id)
 
     def outgoing_file_pending(self, local_id: str) -> bool:
         return local_id in self._outgoing_files
@@ -1764,65 +1784,14 @@ class ChatEngine:
             if self._outgoing_files.get(local_id) is task:
                 self._outgoing_files.pop(local_id, None)
 
-    async def _finish_outgoing_file(
-        self,
-        local_id: str,
-        record: dict[str, Any],
-        offer: DirectFileOffer | None,
-        *,
-        close_offer: bool = True,
-    ) -> str:
-        recipients = list(record["recipients"])
-        conv_key = str(record["conv"])
-        try:
-            if not record.get("uploaded"):
-                direct_done = False
-                if offer is not None:
-                    direct_done = await offer.wait_for(len(recipients))
-                if not direct_done:
-                    try:
-                        await self._upload_file(record)
-                    except ProtocolError as exc:
-                        if "对方不在线" not in str(exc):
-                            raise
-                        record["waiting"] = True
-                        self.store.save_file_job(local_id, record)
-                        if not record.get("logged_wait"):
-                            self.store.add_history(conv_key, "系统", "对方不在线，文件会在对方上线后发送")
-                            record["logged_wait"] = True
-                            self.store.save_file_job(local_id, record)
-                        return "对方不在线，文件会在对方上线后发送"
-                record["uploaded"] = True
-                record["waiting"] = False
-                record.pop("direct", None)
-                self.store.save_file_job(local_id, record)
-        finally:
-            if close_offer and offer is not None:
-                await self._close_file_offer(offer)
-        size = max(int(record["meta"]["size"]), 1)
-        self._progress(local_id, size, size)
-        return str(record["history"])
-
-    def _watch_file_offer(self, offer: DirectFileOffer, recipients: list[str]) -> None:
-        file_id = offer.file_id.hex()
-        self._direct_offers[file_id] = (offer, list(recipients))
-
-        def mapped(_mapped: str, current: DirectFileOffer = offer, peers: list[str] = list(recipients)) -> None:
+    def _signal_file_peer(self, peer: str, file_id: bytes, info: dict, group: str | None) -> None:
+        async def announce() -> None:
             try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            loop.create_task(self._announce_file_direct(current, peers))
-
-        offer.on_mapped = mapped
-
-    async def _announce_file_direct(self, offer: DirectFileOffer, recipients: list[str]) -> None:
-        info = offer.info()
-        for peer in recipients:
-            try:
-                await self._send_file_peer(peer, offer.file_id, info.get("udp") or [], info)
+                await self._send_file_peer(peer, file_id, info["udp"], info if "token" in info else None, group=group)
             except Exception:
                 self.last_error = "直连地址没有发出去"
+
+        self._track(asyncio.create_task(announce()))
 
     async def _send_file_peer(
         self,
@@ -1830,6 +1799,8 @@ class ChatEngine:
         file_id: bytes,
         udp: list[str],
         direct: dict | None = None,
+        *,
+        group: str | None = None,
     ) -> None:
         body: dict[str, Any] = {"id": file_id.hex(), "udp": list(udp)[:12]}
         cleaned = clean_direct(direct) if direct is not None else None
@@ -1844,9 +1815,9 @@ class ChatEngine:
                 {
                     "v": 1,
                     "text": "",
-                    "group": None,
+                    "group": group,
                     "kind": "file_peer",
-                    "gstate": None,
+                    "gstate": self._verified_group_state(group).state_hash().hex() if group else None,
                     "peer": body,
                 },
                 ensure_ascii=False,
@@ -1854,7 +1825,7 @@ class ChatEngine:
             ).encode("utf-8")
             msg, message_key = encrypt(state, inner)
             del message_key
-            payload = encode_ratchet_payload(msg, x3dh=x3dh, group=None, kind="file_peer")
+            payload = encode_ratchet_payload(msg, x3dh=x3dh, group=group, kind="file_peer")
             self.store.save_session_with_outbox(peer, state, payload)
             await self.request(
                 {
@@ -1874,24 +1845,31 @@ class ChatEngine:
             return
         file_id = str(raw.get("id") or "")
         udp = clean_peer_candidates(raw.get("udp"))
-        watched = self._direct_offers.get(file_id)
-        if watched is not None and udp:
-            offer, recipients = watched
-            if sender in recipients:
-                offer.add_peer(udp)
+        key = (file_id, sender)
+        offer = self._direct_offers.get(key)
+        if offer is not None and udp:
+            offer.add_peer(udp)
         direct = clean_direct(raw.get("direct"))
-        pull = self._direct_pulls.get(file_id)
-        if pull is not None and direct is not None:
+        if direct is None:
+            return
+        pull = self._direct_pulls.get(key)
+        if pull is not None:
             pull.update_sender(direct)
-
-    async def _close_file_offer(self, offer: DirectFileOffer) -> None:
-        self._direct_offers.pop(offer.file_id.hex(), None)
-        try:
-            await offer.close()
-        finally:
-            closer = getattr(offer.read_chunk, "close", None)
-            if closer is not None:
-                closer()
+            return
+        if file_id in self._incoming_done:
+            return
+        # 原信封和地址刷新可以在同一轮消息处理里到达，此时下载任务可能还没开始。
+        pending = self._receiving_files.get(file_id)
+        if pending is not None:
+            if pending["sender"] == sender:
+                pending["direct"] = direct
+            return
+        for pending_id, record in self.store.list_incoming_files():
+            if pending_id == file_id and record.get("sender") == sender:
+                record["direct"] = direct
+                record["announced"] = False
+                self._queue_incoming_file(record)
+                break
 
     def _new_file_job(
         self,
@@ -1941,7 +1919,7 @@ class ChatEngine:
                 except AttachmentError as exc:
                     raise ProtocolError(exc.message) from exc
                 rel = f"files/{meta.file_id.hex()}/{meta.name}"
-                place_local_copy(file_path, root / rel)
+                meta.sha256 = place_local_copy(file_path, root / rel, size)
         else:
             if len(data) > MAX_FILE_BYTES:
                 raise ProtocolError("文件超过 8GiB")
@@ -1974,6 +1952,7 @@ class ChatEngine:
                 dest = root / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(payload)
+                meta.sha256 = hashlib.sha256(payload).digest()
         return {
             "local_id": local_id,
             "conv": conv,
@@ -2015,127 +1994,6 @@ class ChatEngine:
             store="cipher" if record.get("sealed") else "plain",
         )
 
-    async def _upload_file(self, record: dict[str, Any]) -> None:
-        if record.get("sealed"):
-            await self._upload_sealed(record)
-            return
-        meta = meta_from_dict(record["meta"])
-        blob_id = meta.file_id.hex()
-        await self.request(
-            {
-                "type": "blob_begin",
-                "id": blob_id,
-                "size": meta.size,
-                "chunks": meta.chunks,
-                "recipients": list(record["recipients"]),
-            },
-            "blob_begin_ok",
-        )
-        src = attachment_root(self.store.path) / str(record["rel"])
-        if not src.is_file():
-            raise ProtocolError("文件不存在")
-        total = max(meta.size, 1)
-        sent = 0
-        lock = asyncio.Lock()
-        failed: list[BaseException] = []
-        slots = asyncio.Semaphore(self._chunk_window())
-        hasher = hashlib.sha256()
-        fd = os.open(src, os.O_RDONLY)
-        in_flight: list[asyncio.Task] = []
-
-        def read_and_hash(index: int) -> bytes:
-            piece = read_plain_chunk(fd, meta, index)
-            hasher.update(piece)
-            return piece
-
-        async def send_one(index: int, piece: bytes) -> None:
-            nonlocal sent
-            try:
-                ciphertext = await asyncio.to_thread(encrypt_chunk, meta, index, piece)
-                await self._send_blob_chunk(blob_id, index, ciphertext)
-                async with lock:
-                    sent += len(piece)
-                    done = sent
-                self._progress(str(record["local_id"]), done, total)
-            except Exception as exc:
-                failed.append(exc)
-            finally:
-                slots.release()
-
-        try:
-            for index in range(meta.chunks):
-                if failed:
-                    break
-                piece = await asyncio.to_thread(read_and_hash, index)
-                await slots.acquire()
-                if failed:
-                    slots.release()
-                    break
-                in_flight.append(asyncio.create_task(send_one(index, piece)))
-        finally:
-            if in_flight:
-                await asyncio.gather(*in_flight)
-            os.close(fd)
-        if failed:
-            raise failed[0]
-        record["meta"]["sha256"] = b64e(hasher.digest())
-        await self.request({"type": "blob_finish", "id": blob_id}, "blob_finish_ok")
-
-    async def _send_blob_chunk(self, blob_id: str, index: int, ciphertext: bytes) -> None:
-        request_id = uuid.uuid4().hex
-        frame = pack_blob_frame("U", request_id, blob_id, index, ciphertext)
-        if len(frame) > MAX_BLOB_FRAME:
-            raise ProtocolError("单条 WebSocket 消息超过 8MiB")
-        fut = self._arm(request_id)
-        try:
-            async with self._send_lock:
-                await self.ws.send(frame)
-            result = await asyncio.wait_for(fut, timeout=BLOB_TIMEOUT)
-        finally:
-            self._disarm(request_id)
-        if result.get("type") == "error":
-            raise ProtocolError(result.get("message") or "服务器错误")
-        if result.get("type") != "blob_chunk_ok" or result.get("idx") != index:
-            raise ProtocolError("分片编号对不上")
-
-    async def _upload_sealed(self, record: dict[str, Any]) -> None:
-        """视频缓存已经是分片密文，上传时直接发送这些分片。"""
-        meta = meta_from_dict(record["meta"])
-        folder = resolve_rel(self.store.path, str(record["rel"]))
-        blob_id = meta.file_id.hex()
-        await self.request(
-            {
-                "type": "blob_begin",
-                "id": blob_id,
-                "size": meta.size,
-                "chunks": meta.chunks,
-                "recipients": list(record["recipients"]),
-            },
-            "blob_begin_ok",
-        )
-        total = max(meta.size, 1)
-        sent = 0
-        lock = asyncio.Lock()
-
-        async def one(index: int) -> None:
-            nonlocal sent
-
-            def read() -> bytes:
-                try:
-                    return read_cipher_chunk(folder, meta, index)
-                except AttachmentError as exc:
-                    raise ProtocolError(exc.message) from exc
-
-            ciphertext = await asyncio.to_thread(read)
-            await self._send_blob_chunk(blob_id, index, ciphertext)
-            async with lock:
-                sent += plaintext_len(meta.size, meta.chunks, index)
-                done = sent
-            self._progress(str(record["local_id"]), done, total)
-
-        await self._run_indexed(meta.chunks, one)
-        await self.request({"type": "blob_finish", "id": blob_id}, "blob_finish_ok")
-
     def _load_media_record(self, file_id: str) -> Any:
         raw = self.store.load_media_meta(file_id) or self.store.load_file_cache(file_id)
         if raw is None:
@@ -2162,7 +2020,7 @@ class ChatEngine:
         meta = self._load_media_record(file_id)
         await asyncio.to_thread(export_cipher_pack, self._media_folder(meta), meta, Path(dest))
 
-    async def _deliver_file_envelope(self, peer: str, record: dict[str, Any]) -> None:
+    async def _deliver_file_envelope(self, peer: str, record: dict[str, Any], direct: dict) -> None:
         lock = self._peer_locks.setdefault(peer, asyncio.Lock())
         async with lock:
             if peer in (record.get("enveloped") or []):
@@ -2184,9 +2042,7 @@ class ChatEngine:
             }
             if record.get("voice"):
                 inner_body["voice"] = record["voice"]
-            direct = clean_direct(record.get("direct"))
-            if direct is not None:
-                inner_body["direct"] = direct
+            inner_body["direct"] = direct
             inner = json.dumps(
                 inner_body,
                 ensure_ascii=False,
@@ -2340,8 +2196,7 @@ class ChatEngine:
             }
             # 先把文件气泡放进收件箱，后面紧跟着的文字才不会显示在文件前面。
             await self._announce_incoming_file(record)
-            task = asyncio.create_task(self._receive_file_task(sender, verified_group, record))
-            self._tasks.append(task)
+            self._queue_incoming_file(record)
             return
         who = "系统" if verified_kind == "group_meta" else sender
         self.store.add_history(conv, who, text)
@@ -2355,30 +2210,24 @@ class ChatEngine:
         self.inbox.put_nowait(Incoming(sender, "", group, "error", phrase))
 
     async def _retry_waiting_files(self) -> None:
-        if getattr(self, "_file_retry", False):
-            return
-        self._file_retry = True
-        try:
-            for record in self.store.list_file_jobs():
-                if not record.get("waiting"):
-                    continue
-                try:
-                    await self.send_file(local_id=str(record.get("local_id") or ""))
-                except Exception:
-                    self.last_error = "未送出的文件将在对方上线后重试"
-        finally:
-            self._file_retry = False
-
-    async def _retry_incoming_files(self) -> None:
-        for _blob_id, record in self.store.list_incoming_files():
+        for local_id in tuple(self._waiting_files):
+            if local_id in self._sending_files:
+                continue
+            record = self.store.load_file_job(local_id)
+            if not record or not record.get("waiting"):
+                self._waiting_files.discard(local_id)
+                continue
+            pending = set(record["recipients"]) - set(record.get("received_by", []))
+            if not pending.intersection(self.online_users):
+                continue
+            error = ""
             try:
-                await self._accept_incoming(record)
-            except AttachmentError:
-                blob_id = str(record.get("meta", {}).get("id") or _blob_id)
-                self.store.delete_incoming_file(blob_id)
-                self._fail(str(record.get("sender") or ""), record.get("group"), "GCM 失败")
-            except Exception:
-                self.last_error = "文件下载将在下次连接重试"
+                await self.send_file(local_id=local_id, conv=record["conv"], group=record.get("group"))
+            except Exception as exc:
+                error = str(exc) or "P2P 直传未完成，请重试"
+                self.last_error = error
+            if self.on_file_retry is not None:
+                self.on_file_retry(local_id, error)
 
     async def _announce_incoming_file(self, record: dict[str, Any]) -> None:
         if record.get("announced"):
@@ -2427,29 +2276,24 @@ class ChatEngine:
             )
         )
 
-    async def _receive_file_task(
-        self, sender: str, group: str | None, record: dict[str, Any]
-    ) -> None:
-        try:
-            await self._accept_incoming(record)
-        except AttachmentError:
-            self._fail(sender, group, "GCM 失败")
-        except Exception:
-            self._fail(sender, group, "文件下载失败")
+    def _queue_incoming_file(self, record: dict[str, Any]) -> None:
+        file_id = record["meta"]["id"]
+        if file_id in self._receiving_files or file_id in self._incoming_done:
+            return
+        self._receiving_files[file_id] = record
 
-    async def _accept_incoming(self, record: dict[str, Any]) -> None:
-        """同一份文件只下载一次。登录补拉和实时信封可能撞在一起。"""
-        blob_id = str(record.get("meta", {}).get("id") or "")
-        async with self._incoming_lock:
-            if blob_id in self._incoming_done:
-                return
-            self._incoming_done.add(blob_id)
-        try:
-            await self._finish_incoming(record)
-        except Exception:
-            async with self._incoming_lock:
-                self._incoming_done.discard(blob_id)
-            raise
+        async def receive() -> None:
+            try:
+                await self._finish_incoming(record)
+                self._incoming_done.add(file_id)
+            except AttachmentError:
+                self._fail(record["sender"], record.get("group"), "GCM 失败")
+            except Exception:
+                self._fail(record["sender"], record.get("group"), "P2P 直传失败，请双方保持在线并检查网络及防火墙")
+            finally:
+                self._receiving_files.pop(file_id, None)
+
+        self._track(asyncio.create_task(receive()))
 
     async def _finish_incoming(self, record: dict[str, Any]) -> None:
         meta = meta_from_dict(record["meta"])
@@ -2472,63 +2316,10 @@ class ChatEngine:
                 else f"dm:{record['sender']}"
             )
         )
-        progress_view = {
-            "name": meta.name,
-            "mime": meta.mime,
-            "size": meta.size,
-            "sha256": meta.sha256.hex(),
-            "path": "",
-            "id": blob_id if media else "",
-            "media": media_kind(meta.mime),
-            "caption": caption,
-            "encrypted": media,
-            "file_id": blob_id if media_kind(meta.mime) == "video" or voice is not None else "",
-            "saved": not media,
-            "can_save": self._media_save_allowed(conv, meta.mime) and voice is None,
-        }
-        if voice is not None:
-            progress_view["media"] = "voice"
-            progress_view["duration_ms"] = voice["ms"]
-            progress_view["peaks"] = list(voice["peaks"])
-        await self.inbox.put(
-            Incoming(
-                str(record["sender"]),
-                caption,
-                record.get("group"),
-                "file_progress",
-                local_id=local_id,
-                attachment=progress_view,
-                conv=conv,
-            )
-        )
+        await self._announce_incoming_file(record)
         try:
-            direct_ok = await self._download_direct(record, meta, local_id, media, partial)
-            if media:
-                if not direct_ok:
-                    await self._download_relay(meta, local_id, None)
-                packed = meta_to_dict(meta)
-                self.store.save_media_meta(blob_id, packed)
-                self.store.save_file_cache(blob_id, packed)
-            elif not direct_ok:
-                await self._download_relay(meta, local_id, partial)
-        except AttachmentError:
-            if media:
-                shutil.rmtree(dest, ignore_errors=True)
-            else:
-                partial.unlink(missing_ok=True)
-            self.store.delete_incoming_file(blob_id)
-            await self.inbox.put(
-                Incoming(
-                    str(record["sender"]),
-                    "",
-                    record.get("group"),
-                    "file_abort",
-                    local_id=local_id,
-                    conv=conv,
-                )
-            )
-            raise
-        except Exception:
+            await self._download_direct(record, meta, local_id, media, partial)
+        except (Exception, asyncio.CancelledError):
             if media:
                 shutil.rmtree(dest, ignore_errors=True)
             else:
@@ -2557,7 +2348,6 @@ class ChatEngine:
                 voice=voice,
             )
         else:
-            partial.replace(dest)
             body = history_body(
                 name=meta.name,
                 mime=meta.mime,
@@ -2582,13 +2372,6 @@ class ChatEngine:
         notify = not record.get("delivered")
         record["delivered"] = True
         self.store.delete_incoming_file(blob_id)
-        try:
-            await self.request(
-                {"type": "blob_done", "id": blob_id},
-                "blob_done_ok",
-            )
-        except Exception:
-            self.last_error = "文件已收下，服务器清理将在下次重试"
         if notify:
             view = attachment_view(self.store.path, body)
             if isinstance(view, dict):
@@ -2629,7 +2412,7 @@ class ChatEngine:
         if record.get("sealed"):
             folder = resolve_rel(self.store.path, str(record["rel"]))
             packed = folder / "chunks.bin"
-            packed_fd = os.open(packed, os.O_RDONLY) if packed.is_file() else -1
+            packed_fd = os.open(packed, os.O_RDONLY | getattr(os, "O_BINARY", 0)) if packed.is_file() else -1
 
             def read_sealed(index: int) -> bytes:
                 try:
@@ -2655,7 +2438,7 @@ class ChatEngine:
             read_sealed.close = close_sealed  # type: ignore[attr-defined]
             return read_sealed
         src = attachment_root(self.store.path) / str(record["rel"])
-        plain_fd = os.open(src, os.O_RDONLY)
+        plain_fd = os.open(src, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
         def read_plain(index: int) -> bytes:
             piece = read_plain_chunk(plain_fd, meta, index)
@@ -2671,247 +2454,103 @@ class ChatEngine:
         return read_plain
 
     async def _download_direct(
-        self,
-        record: dict[str, Any],
-        meta: Any,
-        local_id: str,
-        media: bool,
-        partial: Path,
-    ) -> bool:
+        self, record: dict[str, Any], meta: Any, local_id: str, media: bool, partial: Path,
+    ) -> None:
         direct = clean_direct(record.get("direct"))
         if direct is None:
-            return False
-        blob_id = meta.file_id.hex()
-        if media:
-            folder = attachment_root(self.store.path) / "cipher" / blob_id
-            if folder.exists():
-                shutil.rmtree(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-            pack = CipherPack(folder, meta)
+            raise ProtocolError("文件缺少直连地址，请对方更新客户端后重发")
+        sender = record["sender"]
+        key = (meta.file_id.hex(), sender)
+        stride = plain_chunk_size(meta.size, meta.chunks)
+        digest = hashlib.sha256()
+        received = 0
+        count = 0
+        ordered = True
+        out = -1
+        pack = None
 
-            def store_chunk(index: int, ciphertext: bytes) -> int:
+        def write_pieces(batch: list[tuple[int, bytes]]) -> int:
+            nonlocal received, count, ordered
+            for index, ciphertext in batch:
                 piece = decrypt_chunk(meta, index, ciphertext)
-                pack.write(index, bytes(ciphertext))
-                return len(piece)
-
-            async def write_chunk(index: int, ciphertext: bytes) -> None:
-                written = await asyncio.to_thread(store_chunk, index, ciphertext)
-                self._progress(local_id, min(meta.size, (index + 1) * max(1, meta.size // max(meta.chunks, 1))), max(meta.size, 1))
-                del written
-        else:
-            partial.parent.mkdir(parents=True, exist_ok=True)
-            with partial.open("wb") as handle:
-                handle.truncate(meta.size)
-            out = os.open(partial, os.O_RDWR)
-
-            def write_piece(index: int, ciphertext: bytes) -> int:
-                piece = decrypt_chunk(meta, index, ciphertext)
-                pwrite(out, piece, index * plain_chunk_size(meta.size, meta.chunks))
-                return len(piece)
-
-            async def write_chunk(index: int, ciphertext: bytes) -> None:
-                await asyncio.to_thread(write_piece, index, ciphertext)
-                self._progress(local_id, min(meta.size, (index + 1) * max(1, meta.size // max(meta.chunks, 1))), max(meta.size, 1))
-
-        pull = DirectFilePull(direct, meta.file_id, meta.key, meta.chunks, write_chunk)
-        self._direct_pulls[blob_id] = pull
-        try:
-            await pull.start()
-            sender = str(record.get("sender") or "")
-            if sender and sender != self.username:
-                await self._send_file_peer(sender, meta.file_id, pull.candidates())
-
-                def mapped(_mapped: str, current: DirectFilePull = pull, peer: str = sender) -> None:
-                    try:
-                        loop = asyncio.get_running_loop()
-                    except RuntimeError:
-                        return
-                    loop.create_task(self._send_file_peer(peer, meta.file_id, current.candidates()))
-
-                pull.on_mapped = mapped
-            await pull.run()
-            if media:
-                def verify_cache() -> None:
-                    digest = hashlib.sha256()
-                    total = 0
-                    folder = attachment_root(self.store.path) / "cipher" / blob_id
+                if pack is not None:
+                    pack.write(index, ciphertext)
+                elif pwrite(out, piece, index * stride) != len(piece):
+                    raise OSError("文件写入不完整")
+                ordered = ordered and index == count
+                if ordered:
+                    digest.update(piece)
+                received += len(piece)
+                count += 1
+            if count == meta.chunks:
+                # 顺序到达时只解密一次。仅 UDP 乱序时需要按磁盘顺序重算摘要。
+                if ordered:
+                    actual = digest.digest()
+                elif pack is None:
+                    actual = hash_file(partial)
+                else:
+                    check = hashlib.sha256()
                     for index in range(meta.chunks):
-                        ciphertext = read_cipher_chunk(folder, meta, index)
-                        piece = decrypt_chunk(meta, index, ciphertext)
-                        digest.update(piece)
-                        total += len(piece)
-                    if digest.digest() != meta.sha256 or total != meta.size:
-                        raise AttachmentError("摘要不一致")
+                        check.update(decrypt_chunk(meta, index, read_cipher_chunk(partial, meta, index)))
+                    actual = check.digest()
+                if received != meta.size or actual != meta.sha256:
+                    raise AttachmentError("摘要不一致")
+            return received
 
-                await asyncio.to_thread(verify_cache)
+        async def write_batch(batch: list[tuple[int, bytes]]) -> None:
+            # 取消协程不会停止工作线程，必须等写操作结束才能关闭 Windows 文件句柄。
+            task = asyncio.create_task(asyncio.to_thread(write_pieces, batch))
+            try:
+                done = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+            if done < meta.size:
+                self._progress(local_id, done, meta.size)
+
+        async def write_chunk(index: int, ciphertext: bytes) -> None:
+            await write_batch([(index, ciphertext)])
+
+        def finalize() -> None:
+            nonlocal out
+            if count != meta.chunks:
+                raise ProtocolError("P2P 直传文件不完整")
+            if pack is not None:
+                pack.close()
+                packed = meta_to_dict(meta)
+                self.store.save_media_meta(key[0], packed)
+                self.store.save_file_cache(key[0], packed)
             else:
+                # Windows 不允许将打开的 .part 文件改名。确认前就必须保证目的文件可用。
                 os.close(out)
                 out = -1
-                digest = await asyncio.to_thread(hash_file, partial)
-                if digest != meta.sha256 or partial.stat().st_size != meta.size:
-                    raise AttachmentError("摘要不一致")
+                partial.replace(partial.with_suffix(""))
             self._progress(local_id, max(meta.size, 1), max(meta.size, 1))
-            return True
-        except AttachmentError:
-            raise
-        except Exception:
+
+        pull = DirectFilePull(
+            direct, meta.file_id, meta.key, meta.chunks, write_chunk,
+            write_batch=write_batch, finalize=finalize,
+        )
+        self._direct_pulls[key] = pull
+        try:
+            await pull.start()
             if media:
-                shutil.rmtree(attachment_root(self.store.path) / "cipher" / blob_id, ignore_errors=True)
+                pack = CipherPack(partial, meta)
             else:
-                partial.unlink(missing_ok=True)
-            return False
+                partial.parent.mkdir(parents=True, exist_ok=True)
+                out = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+            pull.on_mapped = lambda _: self._signal_file_peer(
+                sender, meta.file_id, {"udp": pull.candidates()}, record.get("group")
+            )
+            await pull.run()
         finally:
-            self._direct_pulls.pop(blob_id, None)
+            self._direct_pulls.pop(key, None)
+            self._file_progress.pop(local_id, None)
             pull.close()
-            if media and "pack" in locals():
+            if pack is not None:
                 pack.close()
-            if not media and "out" in locals() and out >= 0:
+            if out >= 0:
                 os.close(out)
-
-    async def _download_relay(self, meta: Any, local_id: str, dest: Path | None) -> None:
-        """直连没成时改走服务器。对方可能还在等直连或正在上传大文件，所以要多等一会儿。"""
-        deadline = time.monotonic() + 20 * 60
-        while True:
-            try:
-                if dest is None:
-                    await self._download_to_cache(meta, local_id)
-                else:
-                    await self._download_file(meta, dest, local_id)
-                return
-            except ProtocolError as exc:
-                if "尚未传完" not in str(exc) or time.monotonic() >= deadline:
-                    raise
-                await asyncio.sleep(0.25)
-
-    async def _download_to_cache(self, meta: Any, local_id: str) -> None:
-        """图片、视频和语音只把密文分片留在 cipher/。摘要在内存里按顺序核对。"""
-        folder = attachment_root(self.store.path) / "cipher" / meta.file_id.hex()
-        await self._download_cipher(meta, folder, local_id)
-
-    async def _download_cipher(self, meta: Any, cache_dir: Path, local_id: str) -> None:
-        """收下视频密文分片。明文只在校验摘要时在内存里走一块，不落盘。"""
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        got = 0
-        lock = asyncio.Lock()
-        blob_id = meta.file_id.hex()
-        pack = CipherPack(cache_dir, meta)
-
-        def store_chunk(index: int, ciphertext: bytes) -> int:
-            piece = decrypt_chunk(meta, index, ciphertext)
-            pack.write(index, bytes(ciphertext))
-            return len(piece)
-
-        async def one(index: int) -> None:
-            nonlocal got
-            resp = await self.request(
-                {"type": "blob_fetch", "id": blob_id, "idx": index},
-                "blob_fetch_ok",
-            )
-            if resp.get("id") != blob_id or resp.get("idx") != index:
-                raise ProtocolError("分片编号对不上")
-            data = resp.get("_bin")
-            if not isinstance(data, (bytes, bytearray)):
-                encoded = resp.get("data")
-                data = b64d(encoded) if isinstance(encoded, str) else None
-            if data is None:
-                raise ProtocolError("分片缺失")
-            written = await asyncio.to_thread(store_chunk, index, bytes(data))
-            async with lock:
-                got += written
-                done = got
-            self._progress(local_id, done, max(meta.size, 1))
-
-        try:
-            await self._run_indexed(meta.chunks, one)
-        finally:
-            pack.close()
-
-        def verify() -> None:
-            digest = hashlib.sha256()
-            total = 0
-            for index in range(meta.chunks):
-                ciphertext = read_cipher_chunk(cache_dir, meta, index)
-                piece = decrypt_chunk(meta, index, ciphertext)
-                digest.update(piece)
-                total += len(piece)
-            if digest.digest() != meta.sha256 or total != meta.size:
-                raise AttachmentError("摘要不一致")
-
-        await asyncio.to_thread(verify)
-
-    async def _download_file(self, meta: Any, dest: Path, local_id: str) -> None:
-        blob_id = meta.file_id.hex()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with dest.open("wb") as handle:
-            handle.truncate(meta.size)
-        got = 0
-        lock = asyncio.Lock()
-        out = os.open(dest, os.O_RDWR)
-
-        def write_piece(index: int, ciphertext: bytes) -> int:
-            piece = decrypt_chunk(meta, index, ciphertext)
-            pwrite(out, piece, index * plain_chunk_size(meta.size, meta.chunks))
-            return len(piece)
-
-        async def one(index: int) -> None:
-            nonlocal got
-            resp = await self.request(
-                {"type": "blob_fetch", "id": blob_id, "idx": index},
-                "blob_fetch_ok",
-            )
-            if resp.get("id") != blob_id or resp.get("idx") != index:
-                raise ProtocolError("分片编号对不上")
-            data = resp.get("_bin")
-            if not isinstance(data, (bytes, bytearray)):
-                encoded = resp.get("data")
-                data = b64d(encoded) if isinstance(encoded, str) else None
-            if data is None:
-                raise ProtocolError("分片缺失")
-            written = await asyncio.to_thread(write_piece, index, bytes(data))
-            async with lock:
-                got += written
-                done = got
-            self._progress(local_id, done, max(meta.size, 1))
-
-        try:
-            await self._run_indexed(meta.chunks, one)
-        finally:
-            os.close(out)
-        digest = await asyncio.to_thread(hash_file, dest)
-        if digest != meta.sha256 or dest.stat().st_size != meta.size:
-            raise AttachmentError("摘要不一致")
-
-    async def _run_indexed(self, count: int, fn: Any) -> None:
-        if count <= 0:
-            return
-        pending: asyncio.Queue[int] = asyncio.Queue()
-        for index in range(count):
-            pending.put_nowait(index)
-        failed: list[BaseException] = []
-
-        async def worker() -> None:
-            while not failed:
-                try:
-                    index = pending.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                try:
-                    await fn(index)
-                except Exception as exc:
-                    failed.append(exc)
-                    return
-
-        tasks = [asyncio.create_task(worker()) for _ in range(min(self._chunk_window(), count))]
-        try:
-            await asyncio.gather(*tasks)
-        except asyncio.CancelledError:
-            for task in tasks:
-                task.cancel()
-            raise
-        if failed:
-            raise failed[0]
 
     def _archive_session(self, peer: str, state: RatchetState) -> None:
         bucket = self.session_archive.setdefault(peer, [])
@@ -3082,8 +2721,6 @@ class ChatEngine:
             if verified_kind == "thread_init" and verified_group:
                 raise ValueError
             if verified_kind == "call" and verified_group:
-                raise ValueError
-            if verified_kind == "file_peer" and verified_group:
                 raise ValueError
             thread = _thread_token(inner.get("thread"))
             thread_title = inner.get("thread_title")
@@ -3649,11 +3286,7 @@ class ChatEngine:
         else:
             self._stop_call_tasks()
         self.persist()
-        for task in self._tasks:
-            task.cancel()
-        if self.ws is not None:
-            await self.ws.close()
-        self.connected = False
+        await self.drop_connection()
         self.store.close()
 
 

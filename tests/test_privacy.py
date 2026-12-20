@@ -80,20 +80,17 @@ def test_media_save_allowed_logic(tmp_path) -> None:
 
 
 def _finish(engine: ChatEngine, record: dict, sealed) -> None:
-    async def fake_download_to_cache(meta, local_id) -> None:
-        del local_id
+    async def fake_download_direct(record, meta, local_id, media, partial) -> None:
+        assert media
+        engine.store.save_media_meta(meta.file_id.hex(), record["meta"])
+        engine.store.save_file_cache(meta.file_id.hex(), record["meta"])
         root = engine.store.path.parent / f"{engine.store.path.stem}.attachments"
         folder = root / "cipher" / meta.file_id.hex()
         folder.mkdir(parents=True, exist_ok=True)
         for index, chunk in enumerate(sealed.chunks):
             (folder / str(index)).write_bytes(chunk)
 
-    async def fake_request(obj, *_expect):
-        assert obj.get("type") == "blob_done"
-        return {"type": "blob_done_ok"}
-
-    engine._download_to_cache = fake_download_to_cache  # type: ignore[method-assign]
-    engine.request = fake_request  # type: ignore[method-assign]
+    engine._download_direct = fake_download_direct  # type: ignore[method-assign]
     asyncio.run(engine._finish_incoming(record))
 
 

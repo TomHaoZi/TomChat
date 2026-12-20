@@ -131,13 +131,19 @@ if (-not (Test-Path $Setup)) {
 }
 
 function Install-Silently([string]$Installer, [string]$Dir, [string]$Label) {
-  $Run = Start-Process -FilePath $Installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/NOICONS", "/MERGETASKS=!desktopicon", "/DIR=`"$Dir`"" -Wait -PassThru
+  # -Wait 也会等安装器自动打开的 TomChat 退出，导致后面的关闭和自检无法执行。
+  Write-Host "开始安装：$Label"
+  $Run = Start-Process -FilePath $Installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/NOICONS", "/MERGETASKS=!desktopicon", "/DIR=`"$Dir`"" -PassThru
+  if (-not $Run.WaitForExit(300000)) {
+    throw "$Label 安装超过 5 分钟未退出"
+  }
   if ($Run.ExitCode -ne 0) {
     throw "$Label 安装失败，退出码 $($Run.ExitCode)"
   }
   # 安装完成后会自动打开 TomChat，检查前先关掉。
   Start-Sleep -Seconds 2
-  Get-Process TomChat -ErrorAction SilentlyContinue | Stop-Process -Force
+  $InstalledExe = Join-Path $Dir "TomChat.exe"
+  Get-Process TomChat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $InstalledExe } | Stop-Process -Force
 }
 
 function Uninstall-Silently([string]$Dir) {

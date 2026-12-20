@@ -1,4 +1,4 @@
-"""转发服务器：只保存账号资料、公钥和离线信封。文件只在内存里转发，通话不留记录。"""
+"""转发服务器：只保存账号资料、公钥和离线信封。文件只在客户端之间直传，通话不留记录。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import asyncio
 import contextvars
 import logging
 import os
-import re
 import sys
 import time
 from typing import Any
@@ -15,7 +14,6 @@ from typing import Any
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from src.attachments import AttachmentError, chunks_allowed, cipher_len
 from src.groups import (
     verify_group_state_sig,
     verify_state_transition,
@@ -23,7 +21,6 @@ from src.groups import (
 from src.prekeys import MLKEM768_PUB_LEN, verify_pq, verify_pq_opk, verify_spk
 from src.call import unpack_call_frame
 from src.protocol import (
-    MAX_BLOB_FRAME,
     MAX_GROUP_MEMBERS,
     MAX_WS_MESSAGE,
     PROJECT_NAME,
@@ -36,8 +33,6 @@ from src.protocol import (
     encode_group_state,
     error_msg,
     loads,
-    pack_blob_frame,
-    unpack_blob_frame,
     validate_group_name,
     validate_username,
 )
@@ -48,9 +43,6 @@ from src.transport import serve_kwargs, tune_tcp
 
 # 一次性 KEM 公钥 1184 字节。16 把加签名仍低于单帧 64KB。
 MAX_PQ_OPK_UPLOAD = 16
-# 文件字节只在转发期间留在内存。超过这个量就等收件人取走前面的分片。
-RELAY_MEMORY_CAP = 24 * 1024 * 1024
-RELAY_WAIT_SECONDS = 45
 
 
 def _decode_pq_opks(
@@ -167,10 +159,6 @@ class ChatServer:
         self.register_per_hour = _env_int("TOMCHAT_REGISTER_PER_HOUR", 0)
         self._register_hits: dict[str, list[float]] = {}
         self._backup_hits: dict[str, list[float]] = {}
-        self._relays: dict[str, dict[str, Any]] = {}
-        self._relay_bytes = 0
-        self._relay_space = asyncio.Event()
-        self._relay_space.set()
         self.rooms: dict[str, set[str]] = {}
 
     async def handler(self, ws: Any) -> None:
@@ -180,29 +168,11 @@ class ChatServer:
         try:
             async for raw in ws:
                 size = len(raw) if isinstance(raw, (bytes, bytearray)) else len(raw.encode("utf-8"))
-                if size > MAX_BLOB_FRAME:
-                    await ws.send(dumps(error_msg("单条 WebSocket 消息超过 8MiB")))
+                if size > MAX_WS_MESSAGE:
+                    await ws.send(dumps(error_msg("单条 WebSocket 消息超过 64KB")))
                     continue
                 if not isinstance(raw, str):
                     framed = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
-                    frame = unpack_blob_frame(framed)
-                    if frame is not None:
-                        if frame[0] != "U":
-                            await ws.send(dumps(error_msg("分片帧无效")))
-                            continue
-                        if username is None:
-                            await ws.send(dumps(error_msg("请先注册或登录")))
-                            continue
-                        _kind, request_id, file_id, index, data = frame
-                        try:
-                            token = socket.begin_request(request_id)
-                            await self.on_blob_chunk_raw(socket, username, file_id, index, data)
-                        except Exception as exc:
-                            log.info("error type=blob_chunk detail=%s", type(exc).__name__)
-                            await socket.send(dumps(error_msg(str(exc))))
-                        finally:
-                            socket.end_request(token)
-                        continue
                     call = unpack_call_frame(framed)
                     if call is None:
                         await ws.send(dumps(error_msg("分片帧无效")))
@@ -221,9 +191,6 @@ class ChatServer:
                 except Exception as exc:
                     await ws.send(dumps(error_msg(str(exc))))
                     continue
-                if msg.get("type") != "blob_chunk" and size > MAX_WS_MESSAGE:
-                    await ws.send(dumps(error_msg("单条 WebSocket 消息超过 64KB")))
-                    continue
                 try:
                     token = socket.begin_request(msg.get("request_id"))
                     username = await self.dispatch(socket, username, msg)
@@ -238,7 +205,6 @@ class ChatServer:
             if username and self.online.get(username) is socket:
                 del self.online[username]
                 log.info("offline user=%s", username)
-                self._drop_owner_relays(username)
                 await self._leave_rooms(username)
                 await self._broadcast_presence()
 
@@ -294,16 +260,8 @@ class ChatServer:
             await self.on_room_leave(ws, username, msg)
         elif typ == "room_signal":
             await self.on_room_signal(ws, username, msg)
-        elif typ == "blob_begin":
-            await self.on_blob_begin(ws, username, msg)
-        elif typ == "blob_chunk":
-            await self.on_blob_chunk(ws, username, msg)
-        elif typ == "blob_finish":
-            await self.on_blob_finish(ws, username, msg)
-        elif typ == "blob_fetch":
-            await self.on_blob_fetch(ws, username, msg)
-        elif typ == "blob_done":
-            await self.on_blob_done(ws, username, msg)
+        elif isinstance(typ, str) and typ.startswith("blob_"):
+            await ws.send(dumps(error_msg("文件仅支持 P2P 直传，请更新双方客户端")))
         elif await handle_social(self, ws, username, msg):
             return username
         else:
@@ -1116,283 +1074,6 @@ class ChatServer:
                 }
             )
         )
-
-    def _blob_id(self, msg: dict[str, Any]) -> str | None:
-        blob_id = msg.get("id")
-        if isinstance(blob_id, str) and re.fullmatch(r"[0-9a-f]{32}", blob_id):
-            return blob_id
-        return None
-
-    async def on_blob_begin(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
-        blob_id = self._blob_id(msg)
-        if blob_id is None:
-            await ws.send(dumps(error_msg("文件编号无效")))
-            return
-        size = msg.get("size")
-        chunks = msg.get("chunks")
-        if (
-            isinstance(size, bool)
-            or not isinstance(size, int)
-            or isinstance(chunks, bool)
-            or not isinstance(chunks, int)
-        ):
-            await ws.send(dumps(error_msg("文件大小无效")))
-            return
-        try:
-            allowed = chunks_allowed(size, chunks)
-        except AttachmentError as exc:
-            await ws.send(dumps(error_msg(exc.message)))
-            return
-        if not allowed:
-            await ws.send(dumps(error_msg("分片数量不对")))
-            return
-        recipients = msg.get("recipients")
-        if (
-            not isinstance(recipients, list)
-            or not recipients
-            or len(recipients) > MAX_GROUP_MEMBERS
-        ):
-            await ws.send(dumps(error_msg("收件人无效")))
-            return
-        clean: list[str] = []
-        for name in recipients:
-            if not isinstance(name, str):
-                await ws.send(dumps(error_msg("收件人无效")))
-                return
-            try:
-                validate_username(name)
-            except ProtocolError:
-                await ws.send(dumps(error_msg("收件人无效")))
-                return
-            if not self.store.user_exists(name):
-                await ws.send(dumps(error_msg(f"收件人 {name} 未注册")))
-                return
-            clean.append(name)
-        clean = sorted(set(clean))
-        if not any(name in self.online for name in clean):
-            await ws.send(dumps(error_msg("对方不在线，文件不会存到服务器")))
-            return
-        current = self._relays.get(blob_id)
-        if current is not None:
-            if (
-                current["owner"] != username
-                or current["size"] != size
-                or current["chunks"] != chunks
-                or set(current["recipients"]) != set(clean)
-            ):
-                await ws.send(dumps(error_msg("文件参数不一致")))
-                return
-        else:
-            self._relays[blob_id] = {
-                "owner": username,
-                "size": size,
-                "chunks": chunks,
-                "recipients": clean,
-                "pieces": {},
-                "uploaded": set(),
-                "fetched": {},
-                "done": set(),
-                "complete": False,
-                "waiters": {},
-            }
-        log.info(
-            "blob_relay user=%s id=%s bytes=%s chunks=%s",
-            username,
-            blob_id,
-            size,
-            chunks,
-        )
-        await ws.send(dumps({"type": "blob_begin_ok", "id": blob_id}))
-
-    def relay_chunk(self, blob_id: str, index: int) -> bytes | None:
-        relay = self._relays.get(blob_id)
-        if relay is None:
-            return None
-        piece = relay["pieces"].get(index)
-        return None if piece is None else bytes(piece)
-
-    def relay_put_chunk(self, blob_id: str, index: int, data: bytes) -> None:
-        relay = self._relays.get(blob_id)
-        if relay is None:
-            return
-        old = relay["pieces"].get(index)
-        if old is not None:
-            self._relay_bytes -= len(old)
-        relay["pieces"][index] = bytes(data)
-        self._relay_bytes += len(data)
-
-    def _drop_owner_relays(self, username: str) -> None:
-        for blob_id, relay in list(self._relays.items()):
-            if relay["owner"] == username and not relay["complete"]:
-                self._relay_drop(blob_id)
-
-    def _relay_drop(self, blob_id: str) -> None:
-        relay = self._relays.pop(blob_id, None)
-        if relay is None:
-            return
-        for piece in relay["pieces"].values():
-            self._relay_bytes -= len(piece)
-        for waiters in relay["waiters"].values():
-            for waiter in waiters:
-                if not waiter.done():
-                    waiter.set_result(None)
-        self._relay_space.set()
-
-    def _relay_release_chunk(self, relay: dict[str, Any], index: int) -> None:
-        online_recipients = [name for name in relay["recipients"] if name in self.online]
-        fetched = relay["fetched"].get(index) or set()
-        if online_recipients and not set(online_recipients) <= fetched:
-            return
-        piece = relay["pieces"].pop(index, None)
-        if piece is not None:
-            self._relay_bytes -= len(piece)
-            self._relay_space.set()
-
-    async def _store_chunk(self, username: str, blob_id: str, index: object, data: bytes | None) -> str | None:
-        relay = self._relays.get(blob_id)
-        if relay is None or relay["owner"] != username:
-            return "无权上传"
-        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < relay["chunks"]:
-            return "分片序号无效"
-        if data is None:
-            return "分片无效"
-        try:
-            expect = cipher_len(relay["size"], relay["chunks"], index)
-        except AttachmentError:
-            return "分片无效"
-        if len(data) != expect:
-            return "分片长度不对"
-        if relay["complete"]:
-            old = relay["pieces"].get(index)
-            if old is not None and old != data:
-                return "文件已完成，不能改分片"
-            return None
-        deadline = time.monotonic() + RELAY_WAIT_SECONDS
-        while self._relay_bytes + len(data) > RELAY_MEMORY_CAP and index not in relay["pieces"]:
-            if time.monotonic() > deadline:
-                return "服务器正忙，文件没有保存，请稍后重试"
-            self._relay_space.clear()
-            try:
-                await asyncio.wait_for(self._relay_space.wait(), timeout=1)
-            except TimeoutError:
-                pass
-        old = relay["pieces"].get(index)
-        if old is not None:
-            self._relay_bytes -= len(old)
-        relay["pieces"][index] = bytes(data)
-        relay["uploaded"].add(index)
-        self._relay_bytes += len(data)
-        for waiter in relay["waiters"].pop(index, []):
-            if not waiter.done():
-                waiter.set_result(bytes(data))
-        return None
-
-    async def on_blob_chunk_raw(
-        self, ws: Any, username: str, blob_id: str, index: int, data: bytes
-    ) -> None:
-        if self._blob_id({"id": blob_id}) is None:
-            await ws.send(dumps(error_msg("文件编号无效")))
-            return
-        reason = await self._store_chunk(username, blob_id, index, data)
-        if reason:
-            await ws.send(dumps(error_msg(reason)))
-            return
-        await ws.send(dumps({"type": "blob_chunk_ok", "id": blob_id, "idx": index}))
-
-    async def on_blob_chunk(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
-        blob_id = self._blob_id(msg)
-        if blob_id is None:
-            await ws.send(dumps(error_msg("文件编号无效")))
-            return
-        encoded = msg.get("data")
-        data = b64d(encoded) if isinstance(encoded, str) else None
-        reason = await self._store_chunk(username, blob_id, msg.get("idx"), data)
-        if reason:
-            await ws.send(dumps(error_msg(reason)))
-            return
-        await ws.send(dumps({"type": "blob_chunk_ok", "id": blob_id, "idx": msg.get("idx")}))
-
-    async def on_blob_finish(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
-        blob_id = self._blob_id(msg)
-        if blob_id is None:
-            await ws.send(dumps(error_msg("文件编号无效")))
-            return
-        relay = self._relays.get(blob_id)
-        if relay is None or relay["owner"] != username:
-            await ws.send(dumps(error_msg("无权上传")))
-            return
-        if not relay["complete"]:
-            if len(relay["uploaded"]) != relay["chunks"]:
-                await ws.send(dumps(error_msg("分片不齐")))
-                return
-            relay["complete"] = True
-        log.info("blob_finish user=%s id=%s bytes=%s", username, blob_id, relay["size"])
-        await ws.send(dumps({"type": "blob_finish_ok", "id": blob_id}))
-
-    async def on_blob_fetch(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
-        blob_id = self._blob_id(msg)
-        if blob_id is None:
-            await ws.send(dumps(error_msg("文件编号无效")))
-            return
-        relay = self._relays.get(blob_id)
-        if relay is None:
-            await ws.send(dumps(error_msg("文件尚未传完")))
-            return
-        if username not in relay["recipients"]:
-            await ws.send(dumps(error_msg("无权下载")))
-            return
-        index = msg.get("idx")
-        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < relay["chunks"]:
-            await ws.send(dumps(error_msg("分片序号无效")))
-            return
-        data = relay["pieces"].get(index)
-        if data is None:
-            waiter: asyncio.Future[bytes | None] = asyncio.get_running_loop().create_future()
-            relay["waiters"].setdefault(index, []).append(waiter)
-            try:
-                data = await asyncio.wait_for(waiter, timeout=RELAY_WAIT_SECONDS)
-            except TimeoutError:
-                data = None
-            relay = self._relays.get(blob_id)
-            if relay is None or data is None:
-                await ws.send(dumps(error_msg("文件尚未传完")))
-                return
-        relay["fetched"].setdefault(index, set()).add(username)
-        self._relay_release_chunk(relay, index)
-        request_id = msg.get("request_id")
-        if isinstance(request_id, str) and len(request_id) == 32 and request_id.isalnum():
-            frame_bin = pack_blob_frame("D", request_id, blob_id, index, data)
-            if len(frame_bin) > MAX_BLOB_FRAME:
-                await ws.send(dumps(error_msg("单条 WebSocket 消息超过 8MiB")))
-                return
-            await ws.send(frame_bin)
-            return
-        frame = dumps(
-            {
-                "type": "blob_fetch_ok",
-                "id": blob_id,
-                "idx": index,
-                "data": b64e(data),
-            }
-        )
-        check_size(frame, MAX_BLOB_FRAME)
-        await ws.send(frame)
-
-    async def on_blob_done(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
-        blob_id = self._blob_id(msg)
-        if blob_id is None:
-            await ws.send(dumps(error_msg("文件编号无效")))
-            return
-        relay = self._relays.get(blob_id)
-        if relay is not None and username not in relay["recipients"]:
-            await ws.send(dumps(error_msg("无权下载")))
-            return
-        if relay is not None:
-            relay["done"].add(username)
-            if set(relay["recipients"]) <= relay["done"]:
-                self._relay_drop(blob_id)
-        log.info("blob_done user=%s id=%s", username, blob_id)
-        await ws.send(dumps({"type": "blob_done_ok", "id": blob_id}))
 
     async def _fanout_control(self, members: list[str], raw: str) -> None:
         for m in members:

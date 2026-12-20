@@ -8,7 +8,7 @@ import socket
 from typing import Any
 from urllib.parse import urlparse
 
-from src.protocol import MAX_BLOB_FRAME
+from src.protocol import MAX_WS_MESSAGE
 
 PING_INTERVAL = 20
 PING_TIMEOUT = 20
@@ -102,7 +102,7 @@ def tune_tcp(ws: Any) -> None:
 
 def serve_kwargs() -> dict[str, Any]:
     return {
-        "max_size": MAX_BLOB_FRAME,
+        "max_size": MAX_WS_MESSAGE,
         "compression": None,
         "ping_interval": PING_INTERVAL,
         "ping_timeout": PING_TIMEOUT,
@@ -115,7 +115,8 @@ def serve_kwargs() -> dict[str, Any]:
 
 def connect_kwargs() -> dict[str, Any]:
     kwargs: dict[str, Any] = {
-        "max_size": MAX_BLOB_FRAME,
+        # 好友列表和群状态等聚合响应可能超过单个请求的 64 KiB。
+        "max_size": 8 * 1024 * 1024 + MAX_WS_MESSAGE,
         "compression": None,
         "ping_interval": PING_INTERVAL,
         "ping_timeout": PING_TIMEOUT,

@@ -195,3 +195,186 @@ def test_ipv6_candidates_are_kept_and_tried_after_lan() -> None:
         "[240e::1]:2",
         "8.8.8.8:1",
     ]
+
+
+def test_tcp_waits_for_verified_write_and_supports_legacy():
+    async def scenario():
+        for legacy in (False, True):
+            offer = DirectFileOffer(b"i" * 16, b"k" * 32, 1, lambda _: b"data")
+            await offer.start()
+            info = offer.info()
+            info["udp"] = []
+            if legacy:
+                info.pop("tcp_ack")
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def write(index, blob):
+                assert index == 0 and blob == b"data"
+                entered.set()
+                await release.wait()
+
+            waiter = asyncio.create_task(offer.wait_for(1, grace=1))
+            pull = asyncio.create_task(receive_direct(info, offer.file_id, offer.key, 1, write))
+            await asyncio.wait_for(entered.wait(), 1)
+            if not legacy:
+                await asyncio.sleep(0.05)
+                assert not waiter.done() and offer.completed == 0
+            release.set()
+            await pull
+            assert await waiter
+            await offer.close()
+
+    asyncio.run(scenario())
+
+
+def test_stale_offer_refresh_switches_udp_probe_to_tcp():
+    from src.direct_file import DirectFilePull
+
+    async def scenario():
+        offer = DirectFileOffer(b"i" * 16, b"k" * 32, 1, lambda _: b"new port")
+        await offer.start()
+        stale = dict(offer.info(), tcp=[], udp=["127.0.0.1:1"])
+        got = {}
+        pull = DirectFilePull(stale, offer.file_id, offer.key, 1, got.__setitem__)
+        await pull.start()
+        started = asyncio.Event()
+        pull.on_mapped = lambda _: started.set()
+        receive = asyncio.create_task(pull.run())
+        await asyncio.wait_for(started.wait(), 1)
+        pull.update_sender(dict(offer.info(), udp=[]))
+        await asyncio.wait_for(receive, 2)
+        assert got == {0: b"new port"} and await offer.wait_for(1, 1)
+        pull.close()
+        await offer.close()
+
+    asyncio.run(scenario())
+
+
+def test_windows_udp_reset_does_not_abort_remaining_candidates(monkeypatch):
+    from src import direct_file
+
+    class ResetOnce:
+        def __init__(self, sock):
+            self.sock = sock
+            self.reset = False
+
+        def __getattr__(self, name):
+            return getattr(self.sock, name)
+
+        def recvfrom(self, size):
+            if not self.reset:
+                self.reset = True
+                raise ConnectionResetError(10054, "WSAECONNRESET")
+            return self.sock.recvfrom(size)
+
+    async def scenario():
+        offer = DirectFileOffer(b"i" * 16, b"k" * 32, 1, lambda _: b"udp")
+        await offer.start()
+        sock = ResetOnce(direct_file._udp_socket())
+        monkeypatch.setattr(direct_file, "_udp_socket", lambda: sock)
+        waiter = asyncio.create_task(offer.wait_for(1, grace=2))
+        got = {}
+        await receive_direct(dict(offer.info(), tcp=[]), offer.file_id, offer.key, 1, got.__setitem__)
+        assert await waiter and sock.reset and got == {0: b"udp"}
+        await offer.close()
+
+    asyncio.run(scenario())
+
+
+def test_udp_retransmits_lost_tail_despite_repeated_status():
+    import struct
+    from src import direct_file
+
+    class DropTail:
+        def __init__(self, sock):
+            self.sock = sock
+            self.dropped = set()
+
+        def __getattr__(self, name):
+            return getattr(self.sock, name)
+
+        def sendto(self, packet, addr):
+            if packet.startswith(direct_file.DATA_MAGIC):
+                index, frag = struct.unpack_from("!IH", packet, 20)
+                if index >= 1 and (index, frag) not in self.dropped:
+                    self.dropped.add((index, frag))
+                    return len(packet)
+            return self.sock.sendto(packet, addr)
+
+    async def scenario():
+        offer = DirectFileOffer(b"t" * 16, b"k" * 32, 9, lambda index: bytes([index]) * 2400)
+        await offer.start()
+        sock = DropTail(offer._udp)
+        offer._udp = sock
+        waiter = asyncio.create_task(offer.wait_for(1, grace=2))
+        got = {}
+        try:
+            async with asyncio.timeout(2):
+                await receive_direct(dict(offer.info(), tcp=[]), offer.file_id, offer.key, 9, got.__setitem__)
+                assert await waiter
+            assert len(sock.dropped) == 16
+            assert got == {i: bytes([i]) * 2400 for i in range(9)}
+        finally:
+            await offer.close()
+            await waiter
+
+    asyncio.run(scenario())
+
+
+def test_udp_selects_one_path_and_retries_full_send_buffer(monkeypatch):
+    import errno
+    from src import direct_file
+
+    class Socket:
+        def __init__(self, sock):
+            self.sock = sock
+            self.full = False
+            self.hellos = set()
+
+        def __getattr__(self, name):
+            return getattr(self.sock, name)
+
+        def sendto(self, packet, addr):
+            if packet.startswith(direct_file.HELLO_MAGIC):
+                self.hellos.add(addr)
+            if packet.startswith(direct_file.DATA_MAGIC) and not self.full:
+                self.full = True
+                raise OSError(errno.ENOBUFS, "send buffer full")
+            return self.sock.sendto(packet, addr)
+
+    async def scenario():
+        sender, receiver, idle = (Socket(direct_file._udp_socket()) for _ in range(3))
+        sockets = iter([sender, receiver])
+        monkeypatch.setattr(direct_file, "_udp_socket", lambda: next(sockets))
+        offer = DirectFileOffer(b"i" * 16, b"k" * 32, 1, lambda _: b"data")
+        await offer.start()
+        targets = [f"127.0.0.1:{s.getsockname()[1]}" for s in (idle, sender)]
+        waiter = asyncio.create_task(offer.wait_for(1, grace=2))
+        got = {}
+        try:
+            async with asyncio.timeout(3):
+                await receive_direct(dict(offer.info(), tcp=[], udp=targets), offer.file_id, offer.key, 1, got.__setitem__)
+                assert await waiter
+            assert sender.full and got == {0: b"data"}
+            assert receiver.hellos == {("127.0.0.1", offer.udp_port)}
+        finally:
+            idle.close()
+            await offer.close()
+            await waiter
+
+    asyncio.run(scenario())
+
+
+def test_close_does_not_wait_on_idle_tcp_peer():
+    async def scenario():
+        offer = DirectFileOffer(b"i" * 16, b"k" * 32, 1, lambda _: b"a")
+        await offer.start()
+        _, writer = await asyncio.open_connection("127.0.0.1", offer.tcp_port)
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(offer.close(), 1)
+        assert offer.active == 0 and not offer._tasks
+        writer.close()
+        await writer.wait_closed()
+
+    asyncio.run(scenario())

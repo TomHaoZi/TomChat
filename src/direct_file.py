@@ -1,13 +1,14 @@
 """文件的用户直连。
 
 文件钥匙仍只放在棘轮信封里。双方交换公网映射后互相打洞，
-能连上就直接传密文分片，不再经过服务器。连不上时由调用方改走原来的转发。
+密文分片只通过 TCP 或 UDP 直传，连不上时通知调用方重试，不经聊天服务器。
 跨网的 UDP 分片按链路能过的大小切开，避免大包在公网上被丢掉。
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -22,10 +23,15 @@ from src.netif import bind_physical, global_ipv6
 from src.direct_call import local_ipv4, parse_candidate, parse_stun_mapped, stun_request, STUN_SERVERS
 
 FILE_MAGIC = b"ECF1"
+FILE_MAGIC_V2 = b"ECF2"
+TCP_READY = b"EFR2"
+TCP_ACK = b"EFA2"
+TCP_BATCH = 768 * 1024
 PUNCH_MAGIC = b"EFP1"
 DATA_MAGIC = b"EFD3"
 STATUS_MAGIC = b"EFS2"
 HELLO_MAGIC = b"EFH1"
+UDP_FIN = b"EFF1"
 TOKEN_LEN = 16
 # 对方的地址要经服务器转一圈才到，隧道慢的时候一两秒不够。
 CONNECT_WAIT = 6.0
@@ -47,6 +53,7 @@ MAX_RATE = 400 * 1024 * 1024
 MAX_WINDOW_BYTES = 32 * 1024 * 1024
 
 ChunkReader = Callable[[int], bytes]
+BatchWriter = Callable[[list[tuple[int, bytes]]], Awaitable[None]]
 ChunkWriter = Callable[[int, bytes], Awaitable[None] | None]
 
 
@@ -68,7 +75,10 @@ def clean_direct(value: object) -> dict | None:
     udp = _clean_candidates(value.get("udp"))
     if not tcp and not udp:
         return None
-    return {"token": token, "tcp": tcp, "udp": udp}
+    result = {"token": token, "tcp": tcp, "udp": udp}
+    if value.get("tcp_ack") is True:
+        result["tcp_ack"] = True
+    return result
 
 
 def clean_peer_candidates(value: object) -> list[str]:
@@ -78,9 +88,18 @@ def clean_peer_candidates(value: object) -> list[str]:
 def parse_any_candidate(token: str) -> tuple[str, int] | None:
     """IPv4 写成 a.b.c.d:port，IPv6 写成 [addr]:port。"""
     if not token.startswith("["):
-        return parse_candidate(token)
+        parsed = parse_candidate(token) if len(token) <= 21 and token.isascii() else None
+        if parsed is None:
+            return None
+        try:
+            ip = ipaddress.IPv4Address(parsed[0])
+        except ValueError:
+            return None
+        if ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            return None
+        return str(ip), parsed[1]
     host, sep, port_text = token[1:].partition("]:")
-    if not sep or not port_text.isdigit():
+    if not sep or len(port_text) > 5 or not port_text.isascii() or not port_text.isdigit():
         return None
     try:
         address = ipaddress.IPv6Address(host)
@@ -112,34 +131,34 @@ def _clean_candidates(value: object) -> list[str]:
     return found
 
 
-def local_networks() -> list[ipaddress.IPv4Network]:
-    networks: list[ipaddress.IPv4Network] = []
-    for ip in local_ipv4():
-        if ip.startswith("127."):
-            continue
+async def _send_stun(sock: socket.socket, tid: bytes) -> None:
+    # 即使是非阻塞套接字，sendto(hostname) 也会在事件循环里同步查 DNS。
+    packet = stun_request(tid)
+
+    async def probe(host: str, port: int) -> None:
         try:
-            networks.append(ipaddress.IPv4Network(f"{ip}/24", strict=False))
-        except ValueError:
-            continue
-    return networks
+            addresses = await asyncio.get_running_loop().getaddrinfo(
+                host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM
+            )
+            if addresses and sock.fileno() >= 0:
+                sock.sendto(packet, addresses[0][4])
+        except OSError:
+            pass
+
+    await asyncio.gather(*(probe(host, port) for host, port in STUN_SERVERS))
 
 
-def tcp_worth_trying(host: str) -> bool:
-    """同一台机器和同一局域网才先试 TCP。外网的内网地址连过去只会空等。
-
-    公网 IPv6 不经过 NAT，自己也有公网 IPv6 时值得直接连。
-    """
-    if host.startswith("127."):
-        return True
-    if ":" in host:
-        return bool(global_ipv6())
+def _udp_socket() -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        address = ipaddress.IPv4Address(host)
-    except ValueError:
-        return False
-    if address.is_private or address.is_link_local:
-        return any(address in network for network in local_networks())
-    return True
+        bind_physical(sock)
+        sock.bind(("0.0.0.0", 0))
+        sock.setblocking(False)
+        _tune(sock)
+        return sock
+    except OSError:
+        sock.close()
+        raise
 
 
 def _tune(sock: socket.socket) -> None:
@@ -261,7 +280,7 @@ class UdpSender:
         self.rate = float(START_RATE)
         self.tokens = 0.0
         self.srtt = 0.08
-        self.last_status = time.monotonic()
+        self.last_echo = None
         self.last_progress = time.monotonic()
         self.inflight_bytes = 0
         # 按实际送达速率定速：随机丢包不降速，只有送达跟不上发送才收。
@@ -285,7 +304,12 @@ class UdpSender:
             self.next_new += 1
             if index in self.done:
                 continue
-            blob = await asyncio.to_thread(self.read_chunk, index)
+            read = asyncio.create_task(asyncio.to_thread(self.read_chunk, index))
+            try:
+                blob = await asyncio.shield(read)
+            except asyncio.CancelledError:
+                await asyncio.gather(read, return_exceptions=True)
+                raise
             item = _Outgoing(_fragments(blob))
             self.inflight[index] = item
             self.inflight_bytes += item.size
@@ -349,13 +373,13 @@ class UdpSender:
 
     def _on_status(self, status, now: float) -> None:
         base, highest, echo, entries = status
-        self.last_status = now
-        sample = ((_now_ms() - echo) & 0xFFFFFFFF) / 1000.0
-        if 0 < sample < 5:
-            self.srtt = self.srtt * 0.85 + sample * 0.15
+        # 空闲时的周期回执重复上次时间戳，不能将空闲时间反复计入 RTT。
+        if echo and echo != self.last_echo:
+            self.last_echo = echo
+            sample = ((_now_ms() - echo) & 0xFFFFFFFF) / 1000.0
+            if 0 < sample < 5:
+                self.srtt = self.srtt * 0.85 + sample * 0.15
         for index in [item for item in self.inflight if item < base]:
-            self._finish_chunk(index)
-        for index in range(self.base, min(base, self.chunks)):
             self._finish_chunk(index)
         last_listed = base - 1
         listed: set[int] = set()
@@ -364,7 +388,8 @@ class UdpSender:
             last_listed = max(last_listed, index)
             listed.add(index)
             if count == 0:
-                self._finish_chunk(index)
+                if index in self.inflight:
+                    self._finish_chunk(index)
                 continue
             item = self.inflight.get(index)
             if item is None:
@@ -373,6 +398,7 @@ class UdpSender:
                 if frag not in item.acked and _bit(bitmap, frag):
                     item.acked.add(frag)
                     self.round_acked += len(item.parts[frag])
+                    self.last_progress = now
             if not item.queued and now - item.last_sent > resend_after:
                 missing = [f for f in range(len(item.parts)) if f not in item.acked]
                 if missing:
@@ -400,21 +426,21 @@ class UdpSender:
                 self._on_status(status, now)
 
     def _timeouts(self, now: float) -> None:
-        limit = max(0.25, self.srtt * 4)
-        if now - self.last_status < limit or now - self.last_probe < limit:
+        limit = min(2.0, max(0.25, self.srtt * 4))
+        # 整块（尤其最后一块）全丢时，收端会持续回相同位图，不能当作进展。
+        if now - self.last_progress < limit or now - self.last_probe < limit:
             return
         self.last_probe = now
         self.rate = max(MIN_RATE, self.rate * 0.5)
         for index, item in self.inflight.items():
             if not item.queued and now - item.last_sent > limit:
                 self._enqueue(index, range(len(item.parts)))
-                break
 
     def _send(self, now: float, elapsed: float) -> int:
         self.tokens = min(self.tokens + self.rate * elapsed, max(64 * 1024, self.rate * 0.004))
         sent = 0
         stamp = _now_ms()
-        while self.queue and self.tokens > 0:
+        while self.queue and self.tokens > 0 and sent < 128:
             index, frag = self.queue.popleft()
             item = self.inflight.get(index)
             if item is None:
@@ -430,7 +456,9 @@ class UdpSender:
             )
             try:
                 self.sock.sendto(packet, self.peer)
-            except (BlockingIOError, InterruptedError):
+            except OSError as exc:
+                if not isinstance(exc, (BlockingIOError, InterruptedError)) and exc.errno not in (errno.ENOBUFS, 10055):
+                    raise
                 self.queue.appendleft((index, frag))
                 item.waiting += 1
                 break
@@ -452,6 +480,10 @@ class UdpSender:
             sent = self._send(now, now - last)
             last = now
             await asyncio.sleep(0 if sent else 0.001)
+        try:
+            self.sock.sendto(UDP_FIN + self.file_id, self.peer)
+        except OSError:
+            pass
         return True
 
 
@@ -467,6 +499,7 @@ class UdpReceiver:
         chunks: int,
         write_chunk: ChunkWriter,
         take_other: Callable[[bytes], bool] | None = None,
+        finalize: Callable[[], None] | None = None,
     ) -> None:
         self.sock = sock
         self.peer = peer
@@ -475,6 +508,7 @@ class UdpReceiver:
         self.chunks = chunks
         self.write_chunk = write_chunk
         self.take_other = take_other
+        self.finalize = finalize
         self.parts: dict[int, dict[int, bytes]] = {}
         self.counts: dict[int, int] = {}
         self.done: set[int] = set()
@@ -486,6 +520,7 @@ class UdpReceiver:
         self.last_data = time.monotonic()
         self.got_data = False
         self.writes: asyncio.Queue = asyncio.Queue()
+        self.pending_bytes = 0
         self.write_error: BaseException | None = None
 
     async def _writer(self) -> None:
@@ -498,6 +533,7 @@ class UdpReceiver:
                 result = self.write_chunk(index, blob)
                 if asyncio.iscoroutine(result):
                     await result
+                self.pending_bytes -= len(blob)
             except BaseException as exc:
                 self.write_error = exc
                 return
@@ -516,7 +552,8 @@ class UdpReceiver:
         if index < self.base or index in self.done:
             return
         piece = data[DATA_HEADER:]
-        if len(piece) > FRAG_PAYLOAD:
+        if (len(piece) > FRAG_PAYLOAD or count > (CHUNK_LIMIT + FRAG_PAYLOAD - 1) // FRAG_PAYLOAD
+                or self.counts.get(index, count) != count):
             raise OSError("直连分片无效")
         bucket = self.parts.setdefault(index, {})
         bucket[frag] = piece
@@ -532,6 +569,7 @@ class UdpReceiver:
         while self.base in self.done:
             self.done.discard(self.base)
             self.base += 1
+        self.pending_bytes += len(blob)
         self.writes.put_nowait((index, blob))
 
     def status(self) -> bytes:
@@ -564,6 +602,10 @@ class UdpReceiver:
                     data, _addr = self.sock.recvfrom(DATA_HEADER + FRAG_PAYLOAD + 64)
                 except (BlockingIOError, InterruptedError, OSError):
                     break
+                if _addr != self.peer:
+                    continue
+                if data == UDP_FIN + self.file_id:
+                    return
                 if data.startswith(DATA_MAGIC) and not answered:
                     self._send_status(time.monotonic())
                     answered = True
@@ -588,7 +630,7 @@ class UdpReceiver:
                         pass
                     last_hello = now
                 drained = 0
-                while drained < 512:
+                while drained < 512 and self.pending_bytes < MAX_WINDOW_BYTES:
                     try:
                         data, _addr = self.sock.recvfrom(DATA_HEADER + FRAG_PAYLOAD + 64)
                     except (BlockingIOError, InterruptedError):
@@ -598,22 +640,28 @@ class UdpReceiver:
                     drained += 1
                     if self.take_other is not None and self.take_other(data):
                         continue
-                    self.accept(data)
+                    if _addr == self.peer:
+                        self.accept(data)
+                if self.base == self.chunks:
+                    break
                 if (self.dirty and now - self.last_status > 0.01) or now - self.last_status > 0.05:
                     self._send_status(now)
                 if drained == 0:
                     await asyncio.sleep(0.001)
                 elif drained >= 512:
                     await asyncio.sleep(0)
-            self._send_status(time.monotonic())
             self.writes.put_nowait(None)
-            await self._linger()
             await writer
             if self.write_error is not None:
                 raise self.write_error
+            if self.finalize is not None:
+                self.finalize()
+            self._send_status(time.monotonic())
+            await self._linger()
         finally:
             if not writer.done():
                 writer.cancel()
+                await asyncio.gather(writer, return_exceptions=True)
 
 
 class DirectFileOffer:
@@ -628,11 +676,16 @@ class DirectFileOffer:
         self.completed = 0
         self.active = 0
         self._server: asyncio.AbstractServer | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._tcp_candidates: list[str] = []
+        self._udp_candidates: list[str] = []
+        self.on_progress: Callable[[int], None] | None = None
         self._udp: socket.socket | None = None
         self._udp_peer: tuple[str, int] | None = None
         self._udp_targets: list[tuple[str, int]] = []
         self._stun_tid = b""
         self._closed = False
+        self._failed = False
         self._serving_udp = False
         self._udp_mapped = ""
         self.tcp_port = 0
@@ -642,13 +695,20 @@ class DirectFileOffer:
         self.on_mapped: Callable[[str], None] | None = None
 
     def info(self) -> dict:
-        tcp = [f"{ip}:{self.tcp_port}" for ip in local_ipv4()] if self.tcp_port else []
-        if self.tcp_port and self._tcp_v6:
-            tcp += [format_candidate(ip, self.tcp_port) for ip in global_ipv6()]
-        udp = [f"{ip}:{self.udp_port}" for ip in local_ipv4()] if self.udp_port else []
+        udp = self._udp_candidates.copy()
         if self._udp_mapped and self._udp_mapped not in udp:
             udp.append(self._udp_mapped)
-        return {"token": self.token.hex(), "tcp": tcp, "udp": udp}
+        return {"token": self.token.hex(), "tcp": self._tcp_candidates.copy(), "udp": udp, "tcp_ack": True}
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            self._failed = True
 
     def add_peer(self, candidates: list[str]) -> None:
         for item in candidates:
@@ -658,18 +718,33 @@ class DirectFileOffer:
         self._punch()
 
     async def start(self) -> None:
-        listener, self._tcp_v6 = _dual_stack_listener()
-        self._server = await asyncio.start_server(self._on_tcp, sock=listener)
-        sock = self._server.sockets[0]
-        self.tcp_port = int(sock.getsockname()[1])
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        bind_physical(udp)
-        udp.bind(("0.0.0.0", 0))
-        udp.setblocking(False)
-        _tune(udp)
-        self._udp = udp
-        self.udp_port = int(udp.getsockname()[1])
-        self._begin_stun()
+        listener = None
+        try:
+            listener, self._tcp_v6 = _dual_stack_listener()
+            self._server = await asyncio.start_server(
+                lambda r, w: self._spawn(self._on_tcp(r, w)), sock=listener
+            )
+            self.tcp_port = int(self._server.sockets[0].getsockname()[1])
+        except OSError:
+            if self._server is None and listener is not None:
+                listener.close()
+        try:
+            self._udp = _udp_socket()
+        except OSError:
+            if self._server is None:
+                raise
+        else:
+            self.udp_port = int(self._udp.getsockname()[1])
+            if os.environ.get("TOMCHAT_DISABLE_STUN") != "1":
+                self._stun_tid = os.urandom(12)
+                self._spawn(_send_stun(self._udp, self._stun_tid))
+        ips = await asyncio.to_thread(local_ipv4)
+        if self.tcp_port:
+            self._tcp_candidates = [format_candidate(ip, self.tcp_port) for ip in ips]
+            if self._tcp_v6:
+                self._tcp_candidates += [format_candidate(ip, self.tcp_port) for ip in await asyncio.to_thread(global_ipv6)]
+        if self.udp_port:
+            self._udp_candidates = [format_candidate(ip, self.udp_port) for ip in ips]
 
     async def wait_for(self, recipients: int, grace: float = CONNECT_WAIT) -> bool:
         deadline = time.monotonic() + grace
@@ -678,7 +753,7 @@ class DirectFileOffer:
             if self.completed >= recipients:
                 return True
             now = time.monotonic()
-            if self.active <= 0 and now >= deadline:
+            if self.active <= 0 and (self._failed or now >= deadline):
                 return self.completed >= recipients
             if self.active > 0 and now - self._progress_at >= STALL_WAIT:
                 return False
@@ -691,6 +766,12 @@ class DirectFileOffer:
         self._server = None
         if server is not None:
             server.close()
+        # Python 3.12 的 wait_closed 会等待已接受的连接，先中止正在阻塞的读写。
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if server is not None:
             await server.wait_closed()
         if self._udp is not None:
             try:
@@ -698,17 +779,6 @@ class DirectFileOffer:
             except OSError:
                 pass
             self._udp = None
-
-    def _begin_stun(self) -> None:
-        if self._udp is None or os.environ.get("TOMCHAT_DISABLE_STUN") == "1":
-            return
-        self._stun_tid = os.urandom(12)
-        packet = stun_request(self._stun_tid)
-        for host, port in STUN_SERVERS:
-            try:
-                self._udp.sendto(packet, (host, port))
-            except OSError:
-                continue
 
     def _punch_packet(self) -> bytes:
         mac = hmac.new(self.key, PUNCH_MAGIC + self.file_id, hashlib.sha256).digest()[:16]
@@ -760,54 +830,80 @@ class DirectFileOffer:
                     self._udp_peer = (addr[0], int(addr[1]))
                     self._serving_udp = True
                     self.active += 1
-                    asyncio.get_running_loop().create_task(self._serve_udp(self._udp_peer))
+                    self._progress_at = time.monotonic()
+                    self._spawn(self._serve_udp(self._udp_peer))
                     return
         self._punch()
 
+    def _read_batch(self, start: int) -> tuple[int, bytes]:
+        # 不改变旧版的逐块帧格式；限制一次预读的字节数和分片数。
+        frames = []
+        size = 0
+        for index in range(start, min(start + 16, self.chunks)):
+            blob = self.read_chunk(index)
+            frames.extend((struct.pack("!II", index, len(blob)), blob))
+            size += len(blob)
+            if size >= TCP_BATCH:
+                break
+        return start + len(frames) // 2, b"".join(frames)
+
     async def _on_tcp(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        self.active += 1
+        serving = False
+        success = False
+        ahead = None
         try:
-            hello = await asyncio.wait_for(reader.readexactly(4 + 16 + TOKEN_LEN), timeout=4)
-            if (
-                not hello.startswith(FILE_MAGIC)
-                or hello[4:20] != self.file_id
-                or not hmac.compare_digest(hello[20:], self.token)
-            ):
-                return
+            async with asyncio.timeout(4):
+                hello = await reader.readexactly(20)
+                if hello[:4] not in (FILE_MAGIC, FILE_MAGIC_V2) or hello[4:] != self.file_id:
+                    return
+                ack = hello[:4] == FILE_MAGIC_V2
+                if ack:
+                    writer.write(TCP_READY)
+                    await writer.drain()
+                if not hmac.compare_digest(await reader.readexactly(TOKEN_LEN), self.token):
+                    return
+            self.active += 1
+            serving = True
+            self._progress_at = time.monotonic()
             sock = writer.get_extra_info("socket")
             if sock is not None:
                 try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_BUFFER)
                 except OSError:
                     pass
-            # 读盘和发送并行：这一块在路上时，下一块已经在读了。
-            ahead = asyncio.ensure_future(asyncio.to_thread(self.read_chunk, 0)) if self.chunks else None
-            try:
-                for index in range(self.chunks):
-                    blob = await ahead
-                    ahead = (
-                        asyncio.ensure_future(asyncio.to_thread(self.read_chunk, index + 1))
-                        if index + 1 < self.chunks
-                        else None
-                    )
-                    writer.write(struct.pack("!II", index, len(blob)) + blob)
-                    await writer.drain()
-                    self._progress_at = time.monotonic()
-            finally:
-                if ahead is not None:
-                    ahead.cancel()
+            index = 0
+            if self.chunks:
+                ahead = asyncio.create_task(asyncio.to_thread(self._read_batch, 0))
+            while index < self.chunks:
+                index, frames = await asyncio.shield(ahead)
+                ahead = (asyncio.create_task(asyncio.to_thread(self._read_batch, index))
+                         if index < self.chunks else None)
+                writer.write(frames)
+                await writer.drain()
+                self._progress_at = time.monotonic()
+                if self.on_progress:
+                    self.on_progress(index)
             writer.write(struct.pack("!II", 0xFFFFFFFF, 0))
             await writer.drain()
+            if ack and await asyncio.wait_for(reader.readexactly(4), STALL_WAIT) != TCP_ACK:
+                return
             self.completed += 1
-        except Exception:
+            success = True
+        except (OSError, asyncio.IncompleteReadError):
             return
         finally:
-            self.active = max(0, self.active - 1)
+            if serving:
+                self.active -= 1
+                if not success:
+                    self._failed = True
+            if self._closed or (serving and not success):
+                writer.transport.abort()
             writer.close()
+            if ahead is not None:
+                await asyncio.gather(ahead, return_exceptions=True)
             try:
                 await writer.wait_closed()
-            except Exception:
+            except OSError:
                 pass
 
     async def _serve_udp(self, peer: tuple[str, int]) -> None:
@@ -818,6 +914,8 @@ class DirectFileOffer:
 
             def progressed() -> None:
                 self._progress_at = time.monotonic()
+                if self.on_progress:
+                    self.on_progress(len(sender.done))
 
             sender = UdpSender(sock, peer, self.file_id, self.chunks, self.read_chunk, progressed)
             try:
@@ -826,6 +924,8 @@ class DirectFileOffer:
                 ok = False
             if ok:
                 self.completed += 1
+            else:
+                self._failed = True
         finally:
             self._serving_udp = False
             self.active = max(0, self.active - 1)
@@ -833,9 +933,16 @@ class DirectFileOffer:
 
 
 class DirectFilePull:
-    """接收方先把自己的地址告诉发送方，再和对方互相打洞。"""
+    """先并行探测 TCP，只有需要 UDP 打洞时才交换接收方地址。"""
 
-    def __init__(self, direct: dict, file_id: bytes, key: bytes, chunks: int, write_chunk: ChunkWriter) -> None:
+    def __init__(
+        self, direct: dict, file_id: bytes, key: bytes, chunks: int, write_chunk: ChunkWriter,
+        *, write_batch: BatchWriter | None = None, finalize: Callable[[], None] | None = None,
+    ) -> None:
+        self.write_batch = write_batch
+        self.finalize = finalize
+        self._stun_task: asyncio.Task | None = None
+        self._local: list[str] = []
         self.direct = dict(direct)
         self.file_id = file_id
         self.key = key
@@ -851,65 +958,53 @@ class DirectFilePull:
         if self.sock is None:
             return []
         port = int(self.sock.getsockname()[1])
-        found = [f"{ip}:{port}" for ip in local_ipv4()]
+        found = [f"{ip}:{port}" for ip in self._local]
         if self.mapped and self.mapped not in found:
             found.append(self.mapped)
         return found
 
     def update_sender(self, direct: dict) -> None:
         cleaned = clean_direct(direct)
-        if cleaned is None:
+        if cleaned is None or cleaned["token"] != self.direct["token"]:
             return
         self.direct = cleaned
 
     async def start(self) -> None:
         if file_token(self.key, self.file_id) != self.token:
             raise OSError("直连校验失败")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        bind_physical(sock)
-        sock.bind(("0.0.0.0", 0))
-        sock.setblocking(False)
-        _tune(sock)
-        self.sock = sock
-        if os.environ.get("TOMCHAT_DISABLE_STUN") != "1":
-            self._stun_tid = os.urandom(12)
-            packet = stun_request(self._stun_tid)
-            for host, port in STUN_SERVERS:
-                try:
-                    sock.sendto(packet, (host, port))
-                except OSError:
-                    continue
 
     async def run(self) -> None:
-        tcp_error: Exception | None = None
-        for candidate in _tcp_order(self.direct.get("tcp") or []):
-            parsed = parse_any_candidate(candidate)
-            if parsed is None or not tcp_worth_trying(parsed[0]):
-                continue
-            try:
-                await asyncio.wait_for(
-                    _receive_tcp(parsed, self.file_id, self.token, self.chunks, self.write_chunk),
-                    timeout=max(30.0, self.chunks * 0.05),
+        while True:
+            tcp = self.direct.get("tcp") or []
+            ack = self.direct.get("tcp_ack") is True
+            stream = await _race_tcp(tcp, self.file_id, ack)
+            if stream is not None:
+                await _receive_tcp(
+                    stream, self.file_id, self.token, self.chunks, self.write_chunk,
+                    ack=ack, write_batch=self.write_batch, finalize=self.finalize,
                 )
                 return
-            except Exception as exc:
-                tcp_error = exc
+            if tcp != self.direct.get("tcp", []):
                 continue
-        try:
-            await self._receive_udp()
-        except Exception as exc:
-            if tcp_error is not None:
-                raise tcp_error from exc
-            raise
+            if not self.direct.get("udp"):
+                raise OSError("直连没有打通")
+            if self.sock is None:
+                self.sock = _udp_socket()
+                if os.environ.get("TOMCHAT_DISABLE_STUN") != "1":
+                    self._stun_tid = os.urandom(12)
+                    self._stun_task = asyncio.create_task(_send_stun(self.sock, self._stun_tid))
+                self._local = await asyncio.to_thread(local_ipv4)
+            if self.on_mapped is not None:
+                self.on_mapped("")
+            if await self._receive_udp(tcp):
+                return
 
     def close(self) -> None:
-        sock = self.sock
-        self.sock = None
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        if self._stun_task is not None:
+            self._stun_task.cancel()
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
 
     def _targets(self) -> list[tuple[str, int]]:
         targets: list[tuple[str, int]] = []
@@ -932,42 +1027,41 @@ class DirectFilePull:
             callback(mapped)
         return True
 
-    async def _receive_udp(self) -> None:
+    async def _receive_udp(self, attempted_tcp: list[str]) -> bool:
         sock = self.sock
         if sock is None:
             raise OSError("没有直连地址")
         punch = PUNCH_MAGIC + self.file_id + hmac.new(self.key, PUNCH_MAGIC + self.file_id, hashlib.sha256).digest()[:16]
-        hello = HELLO_MAGIC + self.file_id + self.token
         peer: tuple[str, int] | None = None
         deadline = time.monotonic() + UDP_WAIT
         while peer is None and time.monotonic() < deadline:
+            # 重发信封里的监听地址可能已失效。收到新端口后立即重试 TCP。
+            if attempted_tcp != self.direct.get("tcp", []):
+                return False
             targets = self._targets()
             if not targets:
                 await asyncio.sleep(0.02)
                 continue
             for target in targets:
                 try:
+                    # 只探测候选地址，避免发送端在另一条路径提前开始发文件。
                     sock.sendto(punch, target)
-                    sock.sendto(hello, target)
                 except OSError:
                     continue
             try:
                 data, addr = sock.recvfrom(2048)
-            except BlockingIOError:
+            except (BlockingIOError, ConnectionResetError, ConnectionRefusedError):
+                # Windows 把任一候选端口不可达报告给下一次 recvfrom（WSAECONNRESET）。
                 await asyncio.sleep(0.01)
                 continue
             if self._take_stun(data):
                 continue
-            if data.startswith(PUNCH_MAGIC) and len(data) >= 20 and data[4:20] == self.file_id:
+            if hmac.compare_digest(data, punch):
                 peer = (addr[0], int(addr[1]))
-                sock.sendto(hello, peer)
-            elif data.startswith(DATA_MAGIC) and len(data) >= DATA_HEADER and data[4:20] == self.file_id:
-                peer = (addr[0], int(addr[1]))
-                await self._finish_udp(peer, data)
-                return
         if peer is None:
             raise OSError("直连没有打通")
         await self._finish_udp(peer, b"")
+        return True
 
     async def _finish_udp(self, peer: tuple[str, int], first: bytes) -> None:
         sock = self.sock
@@ -981,6 +1075,7 @@ class DirectFilePull:
             self.chunks,
             self.write_chunk,
             take_other=self._take_stun,
+            finalize=self.finalize,
         )
         await receiver.run(first)
 
@@ -1045,24 +1140,66 @@ async def _connect_physical(target: tuple[str, int]):
     family = socket.AF_INET6 if ":" in target[0] else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
-        bind_physical(sock)
+        if not target[0].startswith("127."):
+            bind_physical(sock)
         sock.setblocking(False)
         await asyncio.get_running_loop().sock_connect(sock, target)
+        return await asyncio.open_connection(sock=sock, limit=TCP_BATCH)
     except BaseException:
         sock.close()
         raise
-    return await asyncio.open_connection(sock=sock)
+
+
+async def _race_tcp(candidates: list[str], file_id: bytes, ack: bool):
+    # 无法从 /24 判断两台设备能否互通。并行连各地址，只允许胜出的连接拉文件。
+    async def connect(target):
+        writer = None
+        try:
+            wait = TCP_V6_WAIT if ":" in target[0] else TCP_WAIT
+            async with asyncio.timeout(wait):
+                reader, writer = await _connect_physical(target)
+                if ack:
+                    writer.write(FILE_MAGIC_V2 + file_id)
+                    await writer.drain()
+                    if await reader.readexactly(4) != TCP_READY:
+                        raise OSError("直连应答无效")
+                return reader, writer
+        except BaseException:
+            if writer is not None:
+                writer.close()
+            raise
+
+    tasks = [asyncio.create_task(connect(addr)) for item in _tcp_order(candidates)
+             if (addr := parse_any_candidate(item)) is not None]
+    winner = None
+    try:
+        for result in asyncio.as_completed(tasks):
+            try:
+                winner = await result
+                return winner
+            except (OSError, asyncio.IncompleteReadError):
+                continue
+        return None
+    finally:
+        for task in tasks:
+            task.cancel()
+        for stream in await asyncio.gather(*tasks, return_exceptions=True):
+            if isinstance(stream, tuple) and stream is not winner:
+                stream[1].close()
 
 
 async def _receive_tcp(
-    target: tuple[str, int],
+    stream: tuple[asyncio.StreamReader, asyncio.StreamWriter],
     file_id: bytes,
     token: bytes,
     chunks: int,
     write_chunk: ChunkWriter,
+    *,
+    ack: bool,
+    write_batch: BatchWriter | None,
+    finalize: Callable[[], None] | None,
 ) -> None:
-    wait = TCP_V6_WAIT if ":" in target[0] else TCP_WAIT
-    reader, writer = await asyncio.wait_for(_connect_physical(target), timeout=wait)
+    reader, writer = stream
     sock = writer.get_extra_info("socket")
     if sock is not None:
         try:
@@ -1070,26 +1207,40 @@ async def _receive_tcp(
         except OSError:
             pass
     try:
-        writer.write(FILE_MAGIC + file_id + token)
+        writer.write(token if ack else FILE_MAGIC + file_id + token)
         await writer.drain()
-        seen = 0
-        while seen < chunks:
-            header = await reader.readexactly(8)
-            index, length = struct.unpack("!II", header)
-            if index == 0xFFFFFFFF:
-                break
-            if index >= chunks or length <= 0 or length > CHUNK_LIMIT:
-                raise OSError("直连分片无效")
-            blob = await reader.readexactly(length)
-            result = write_chunk(index, blob)
-            if asyncio.iscoroutine(result):
-                await result
-            seen += 1
-        if seen != chunks:
-            raise OSError("直连文件不完整")
+        batch = []
+        size = 0
+        for expected in range(chunks):
+            # 只限制无进展的时间，慢线路上的大文件没有总时限。
+            async with asyncio.timeout(STALL_WAIT):
+                index, length = struct.unpack("!II", await reader.readexactly(8))
+                if index != expected or not 0 < length <= CHUNK_LIMIT:
+                    raise OSError("直连分片无效")
+                blob = await reader.readexactly(length)
+            if write_batch is None:
+                result = write_chunk(index, blob)
+                if asyncio.iscoroutine(result):
+                    await result
+            else:
+                batch.append((index, blob))
+                size += length
+                if size >= TCP_BATCH or len(batch) >= 16 or expected + 1 == chunks:
+                    await write_batch(batch)
+                    batch = []
+                    size = 0
+        if ack:
+            end = await asyncio.wait_for(reader.readexactly(8), STALL_WAIT)
+            if end != struct.pack("!II", 0xFFFFFFFF, 0):
+                raise OSError("直连文件不完整")
+        if finalize is not None:
+            finalize()
+        if ack:
+            writer.write(TCP_ACK)
+            await writer.drain()
     finally:
         writer.close()
         try:
             await writer.wait_closed()
-        except Exception:
+        except OSError:
             pass

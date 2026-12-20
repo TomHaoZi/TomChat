@@ -121,7 +121,7 @@ def read_cipher_chunk(folder: Path, meta: FileMeta, index: int) -> bytes:
     expect = cipher_len(meta.size, meta.chunks, index)
     packed = folder / PACKED_CIPHER
     if packed.is_file():
-        fd = os.open(packed, os.O_RDONLY)
+        fd = os.open(packed, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         try:
             blob = pread(fd, expect, cipher_offset(meta.size, meta.chunks, index))
         finally:
@@ -143,11 +143,15 @@ class CipherPack:
         folder.mkdir(parents=True, exist_ok=True)
         self.meta = meta
         self.path = folder / PACKED_CIPHER
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
         total = cipher_offset(meta.size, meta.chunks, meta.chunks - 1) + cipher_len(
             meta.size, meta.chunks, meta.chunks - 1
         )
-        os.ftruncate(self.fd, total)
+        try:
+            os.ftruncate(self.fd, total)
+        except OSError:
+            self.close()
+            raise
 
     def write(self, index: int, ciphertext: bytes) -> None:
         expect = cipher_len(self.meta.size, self.meta.chunks, index)
@@ -356,15 +360,28 @@ def clear_playback_files(db_path: str | Path) -> None:
             child.unlink(missing_ok=True)
 
 
-def place_local_copy(src: Path, dest: Path) -> None:
-    """发送方留下一份明文。同一文件系统上用硬链接，避免再读一遍大视频。"""
+def place_local_copy(src: Path, dest: Path, size: int) -> bytes:
+    """离线补发必须使用同一份内容，不能硬链接到可能被修改的源文件。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        dest.unlink()
-    try:
-        os.link(src, dest)
-    except OSError:
-        shutil.copyfile(src, dest)
+    digest = hashlib.sha256()
+    with src.open("rb") as source:
+        target = dest.open("xb")
+        try:
+            with target:
+                remaining = size
+                while remaining:
+                    block = source.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        raise OSError("发送时源文件大小发生变化")
+                    target.write(block)
+                    digest.update(block)
+                    remaining -= len(block)
+                if source.read(1):
+                    raise OSError("发送时源文件大小发生变化")
+        except OSError:
+            dest.unlink(missing_ok=True)
+            raise
+    return digest.digest()
 
 
 def chunk_nonce(prefix: bytes, index: int) -> bytes:
@@ -385,6 +402,9 @@ _WINDOWS_RESERVED = {
     "PRN",
     "AUX",
     "NUL",
+    "CONIN$",
+    "CONOUT$",
+    *(f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "¹²³"),
     *(f"COM{index}" for index in range(1, 10)),
     *(f"LPT{index}" for index in range(1, 10)),
 }
@@ -396,7 +416,7 @@ def clean_name(name: str) -> str:
     base = _BAD_FILE_CHARS.sub("_", base).rstrip(" .")
     if base in {"", ".", ".."}:
         base = "file"
-    stem = base.split(".", 1)[0].upper()
+    stem = base.split(".", 1)[0].rstrip().upper()
     if stem in _WINDOWS_RESERVED:
         base = "_" + base
     if len(base) > MAX_NAME_LEN:
