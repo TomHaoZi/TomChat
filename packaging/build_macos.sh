@@ -37,9 +37,12 @@ else
 fi
 
 rm -rf build dist
+# 钉住部署目标，避免本机 SDK 把启动器编得比声明更高。
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 pyinstaller --noconfirm --clean packaging/tomchat.spec
 
 mkdir -p dist/release
+python packaging/check_macos_minos.py dist/TomChat.app
 # 启动后马上退出就是闪退。打进压缩包之前先确认窗口程序能站住。
 dist/TomChat.app/Contents/MacOS/TomChat --self-check
 dist/TomChat.app/Contents/MacOS/TomChat >/tmp/tomchat-launch.log 2>&1 &

@@ -127,12 +127,13 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "TomChat",
             "CFBundleDisplayName": "TomChat",
-            "CFBundleShortVersionString": "1.2.6",
-            "CFBundleVersion": "1.2.6",
+            "CFBundleShortVersionString": "1.2.7",
+            "CFBundleVersion": "1.2.7",
             "NSHighResolutionCapable": True,
             "NSMicrophoneUsageDescription": "TomChat 需要麦克风来发送语音和通话。",
             "NSCameraUsageDescription": "TomChat 需要摄像头来进行视频通话。",
             "NSScreenCaptureUsageDescription": "TomChat 需要录制屏幕，才能在通话中共享屏幕。",
+            # 必须和打包进去的 PySide6/Qt 实际 minos 一致。见 packaging/check_macos_minos.py。
             "LSMinimumSystemVersion": "12.0",
         },
     )

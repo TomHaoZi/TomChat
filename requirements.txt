@@ -2,5 +2,7 @@ cryptography>=44.0.0
 websockets>=12.0
 rich>=13.7.0
 pytest>=8.0.0
-PySide6==6.12.0
+# 6.10+ 的官方 mac 轮子把绑定库 minos 抬到了 15.0，6.12 的 QtCore 更是 14.4。
+# 钉在 6.9.3，才能和 Info.plist 的 macOS 12.0 对齐，并在 14.0 上启动。
+PySide6==6.9.3
 aiortc>=1.9.0

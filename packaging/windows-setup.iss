@@ -1,6 +1,6 @@
 ; Windows 安装包。用户下载 TomChat-Setup.exe 后直接安装并打开，不必准备 Python 或源码。
 #define MyAppName "TomChat"
-#define MyAppVersion "1.2.6"
+#define MyAppVersion "1.2.7"
 #define MyAppExeName "TomChat.exe"
 
 [Setup]
