@@ -5,7 +5,9 @@ alwaysApply: true
 
 # 发布底线：下载下来就能用
 
-TomChat 的每个安装包、每次软件内更新，都必须在**任何一台**没装过 Python、运行库或其他软件的 Windows / macOS 电脑上直接打开使用。缺包、缺 DLL、白屏、没声音这类问题不允许发出去。
+TomChat 是卖给用户的产品。每个安装包、每次软件内更新，都必须在**任何一台**没装过 Python、运行库或其他软件的 Windows / macOS 电脑上直接打开使用。缺包、缺 DLL、白屏、没声音这类问题不允许发出去。
+
+Windows 用户只做两件事：双击 `TomChat-Setup.exe` 装好，以后在软件里点「立即更新」。这两步都必须一次成功，不需要用户懂任何技术、不需要额外下载或设置。凡是用户会碰到的地方，都按"一切方便、全程顺畅"来做，体验优先。
 
 ## 发布前必须满足
 
@@ -18,7 +20,7 @@ TomChat 的每个安装包、每次软件内更新，都必须在**任何一台*
 - 用到新的 Qt 模块或插件（多媒体、图片格式、平台插件）时，在 `packaging/launch.py` 的 `_self_check` 里加一项检查。
 - 自检必须在**用户拿到的形态**上跑：
   - macOS：解开 `TomChat-macOS.zip` 后的 `TomChat.app`。
-  - Windows：用 `TomChat-Setup.exe` 真装一遍之后的 `TomChat.exe`。
+  - Windows：用 `TomChat-Setup.exe` 全新安装后的 `TomChat.exe`，以及在已发布旧版本上覆盖安装（等同软件内更新）后的 `TomChat.exe`。
   - 任何一项自检失败，CI 就失败，不发布。
 - Windows 的运行库（`vcruntime140*.dll`、`msvcp140*.dll`、`python3.dll`）必须放在 `_internal` 里；安装包另带 `vc_redist.x64.exe` 兜底。
 - Windows 只发布 `TomChat-Setup.exe`。不发免安装 zip：用户常常不解压就直接双击，结果报缺 DLL。

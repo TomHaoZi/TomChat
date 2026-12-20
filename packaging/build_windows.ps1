@@ -130,17 +130,43 @@ if (-not (Test-Path $Setup)) {
   throw "TomChat-Setup.exe 没有生成"
 }
 
-# 用户拿到的是安装包，不是打包目录。真装一遍，再对装好的程序自检。
-$InstallDir = Join-Path $env:TEMP "TomChat-install-check"
-if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
-$Install = Start-Process -FilePath $Setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/MERGETASKS=!desktopicon", "/DIR=`"$InstallDir`"" -Wait -PassThru
-if ($Install.ExitCode -ne 0) {
-  throw "TomChat-Setup.exe 安装失败，退出码 $($Install.ExitCode)"
+function Install-Silently([string]$Installer, [string]$Dir, [string]$Label) {
+  $Run = Start-Process -FilePath $Installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/NOICONS", "/MERGETASKS=!desktopicon", "/DIR=`"$Dir`"" -Wait -PassThru
+  if ($Run.ExitCode -ne 0) {
+    throw "$Label 安装失败，退出码 $($Run.ExitCode)"
+  }
+  # 安装完成后会自动打开 TomChat，检查前先关掉。
+  Start-Sleep -Seconds 2
+  Get-Process TomChat -ErrorAction SilentlyContinue | Stop-Process -Force
 }
-Get-Process TomChat -ErrorAction SilentlyContinue | Stop-Process -Force
-Invoke-SelfCheck (Join-Path $InstallDir "TomChat.exe") "安装后"
-$Uninstall = Join-Path $InstallDir "unins000.exe"
-if (Test-Path $Uninstall) {
-  Start-Process -FilePath $Uninstall -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait | Out-Null
+
+function Uninstall-Silently([string]$Dir) {
+  $Uninstall = Join-Path $Dir "unins000.exe"
+  if (Test-Path $Uninstall) {
+    Start-Process -FilePath $Uninstall -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait | Out-Null
+  }
+  if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir -ErrorAction SilentlyContinue }
+}
+
+# 用户拿到的是安装包，不是打包目录。全新安装一遍，再对装好的程序自检。
+$InstallDir = Join-Path $env:TEMP "TomChat-install-check"
+Uninstall-Silently $InstallDir
+Install-Silently $Setup $InstallDir "全新安装"
+Invoke-SelfCheck (Join-Path $InstallDir "TomChat.exe") "全新安装后"
+Uninstall-Silently $InstallDir
+
+# 老用户点「立即更新」，等于在旧版本上覆盖安装。先装上已发布的版本，再用新包覆盖。
+$Previous = Join-Path $env:TEMP "TomChat-Setup-previous.exe"
+try {
+  Invoke-WebRequest -Uri "https://github.com/TomHaoZi/TomChat/releases/download/desktop/TomChat-Setup.exe" -OutFile $Previous
+} catch {
+  Write-Host "没有下载到已发布的旧版本，跳过覆盖安装检查：$_"
+  $Previous = $null
+}
+if ($Previous -and (Test-Path $Previous)) {
+  Install-Silently $Previous $InstallDir "旧版本"
+  Install-Silently $Setup $InstallDir "覆盖更新"
+  Invoke-SelfCheck (Join-Path $InstallDir "TomChat.exe") "覆盖更新后"
+  Uninstall-Silently $InstallDir
 }
 Write-Host "Windows 安装包：dist\release\TomChat-Setup.exe"
