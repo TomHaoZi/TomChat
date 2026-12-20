@@ -86,15 +86,13 @@ def _formats_for(device) -> list[QAudioFormat]:
             return
         found.append(fmt)
 
-    wanted = QAudioFormat()
-    wanted.setSampleRate(VOICE_RATE)
-    wanted.setChannelCount(1)
-    wanted.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-    if device.isFormatSupported(wanted):
-        add(wanted)
+    # Mac 上 isFormatSupported 对 16kHz 也说支持，打开后却一个字节都不给。
+    # 所以先用设备原生格式，自己再降到 16kHz。
     preferred = device.preferredFormat()
     add(preferred)
-    for rate in (48000, 44100, 32000, 24000, 16000):
+    native = preferred.sampleRate()
+    rates = [rate for rate in (native, 48000, 44100, 32000, 24000, 16000) if rate > 0]
+    for rate in dict.fromkeys(rates):
         for channels in (1, 2):
             for sample in (
                 QAudioFormat.SampleFormat.Int16,
@@ -210,7 +208,7 @@ def _decode(raw: bytes, sample_format, channels: int) -> list[int]:
         values.frombytes(raw[:usable])
         if sys.byteorder != "little":
             values.byteswap()
-        return _downmix(values, channels)
+        return [int(item) for item in _downmix(values, channels)]
     if sample_format == QAudioFormat.SampleFormat.Int32:
         usable = len(raw) - (len(raw) % (4 * channels))
         values = array.array("i")
@@ -235,15 +233,16 @@ def _decode(raw: bytes, sample_format, channels: int) -> list[int]:
     return []
 
 
-def _downmix(values, channels: int) -> list[int]:
+def _downmix(values, channels: int) -> list:
+    """不取整：浮点样本在 -1..1 之间，先取整就全成了 0。"""
     if channels <= 1:
-        return [int(item) for item in values]
-    mono: list[int] = []
+        return list(values)
+    mono: list = []
     for index in range(0, len(values) - channels + 1, channels):
         total = 0
         for channel in range(channels):
-            total += int(values[index + channel])
-        mono.append(int(total / channels))
+            total += values[index + channel]
+        mono.append(total / channels)
     return mono
 
 

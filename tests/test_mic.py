@@ -46,3 +46,15 @@ def test_stereo_float_becomes_16k_mono() -> None:
     values = array.array("h")
     values.frombytes(pcm)
     assert max(abs(item) for item in values) < 200
+
+
+def test_mono_float_keeps_its_level() -> None:
+    fmt = QAudioFormat()
+    fmt.setSampleRate(44100)
+    fmt.setChannelCount(1)
+    fmt.setSampleFormat(QAudioFormat.SampleFormat.Float)
+    samples = array.array("f", [0.25, -0.25] * 2205)
+    pcm = to_voice_pcm(samples.tobytes(), fmt)
+    values = array.array("h")
+    values.frombytes(pcm)
+    assert max(abs(item) for item in values) > 4000
