@@ -127,8 +127,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "TomChat",
             "CFBundleDisplayName": "TomChat",
-            "CFBundleShortVersionString": "1.2.7",
-            "CFBundleVersion": "1.2.7",
+            "CFBundleShortVersionString": "1.2.8",
+            "CFBundleVersion": "1.2.8",
             "NSHighResolutionCapable": True,
             "NSMicrophoneUsageDescription": "TomChat 需要麦克风来发送语音和通话。",
             "NSCameraUsageDescription": "TomChat 需要摄像头来进行视频通话。",

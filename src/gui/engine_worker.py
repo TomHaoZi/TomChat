@@ -11,7 +11,7 @@ from typing import Any
 from PySide6.QtCore import QThread, Signal
 
 from src.attachments import attachment_view, preview_text
-from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, split_dm_conv
+from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, restore_account_vault, split_dm_conv
 from src.endpoints import default_host, default_port, remember_connected_uri, resolve_connection_uris
 from src.paths import user_db_path
 from src.protocol import ProtocolError, fingerprint
@@ -130,6 +130,30 @@ class EngineWorker(QThread):
             raise last_error
         raise RuntimeError("连不上服务器")
 
+    async def _restore_account(self, config: ConnectionConfig, db_path: str) -> None:
+        last_error: Exception | None = None
+        for round_index in range(4):
+            if round_index:
+                self.connectionChanged.emit(False, "还没连上，正在重新查找服务器…")
+                await asyncio.sleep(0.25)
+            uris = await asyncio.to_thread(
+                resolve_connection_uris, config.host, config.port, refresh=round_index > 0
+            )
+            for uri in uris:
+                try:
+                    await restore_account_vault(uri, config.username, config.password, db_path)
+                    remember_connected_uri(uri)
+                    return
+                except ProtocolError:
+                    self._discard_db(db_path)
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    self._discard_db(db_path)
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("连不上服务器")
+
     def _discard_db(self, db_path: str) -> None:
         from pathlib import Path
 
@@ -148,15 +172,19 @@ class EngineWorker(QThread):
             probe = ClientStore(db_path)
             existed = probe.exists()
             probe.conn.close()
+        restored = False
         if config.intent == "login" and not existed:
-            raise RuntimeError("还没有这个账号，请先注册")
+            self.connectionChanged.emit(False, "正在从服务器取回这个账号…")
+            await self._restore_account(config, db_path)
+            restored = True
+            existed = True
         if config.intent == "register" and existed:
             raise RuntimeError("这台电脑已经有这个账号，请直接登录")
         self.connectionChanged.emit(False, "正在注册…" if config.intent == "register" else "正在解锁本地保险库…")
         try:
             engine = ChatEngine.open(config.username, config.password, db_path)
         except Exception:
-            if config.intent == "register" and not existed:
+            if (config.intent == "register" and not existed) or restored:
                 self._discard_db(db_path)
             raise
         engine.on_file_progress = self._emit_file_progress
@@ -179,7 +207,7 @@ class EngineWorker(QThread):
         except Exception:
             await engine.close()
             self.engine = None
-            if config.intent == "register" and not existed:
+            if (config.intent == "register" and not existed) or restored:
                 self._discard_db(db_path)
             raise
         outbox_after = set(engine.store.list_outbox_peers())

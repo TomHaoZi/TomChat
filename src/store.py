@@ -58,6 +58,18 @@ def decrypt_blob(key: bytes, blob: bytes) -> bytes:
     return AESGCM(key).decrypt(blob[:NONCE_LEN], blob[NONCE_LEN:], None)
 
 
+def seal_identity_backup(password: str, identity: IdentityKeys) -> tuple[bytes, bytes]:
+    """用口令封好身份私钥。服务器只保存这份密文，换电脑时再用同一口令打开。"""
+    salt = os.urandom(SALT_LEN)
+    blob = encrypt_blob(derive_vault_key(password, salt), _identity_to_json(identity))
+    return salt, blob
+
+
+def open_identity_backup(password: str, salt: bytes, blob: bytes) -> IdentityKeys:
+    key = derive_vault_key(password, salt)
+    return _identity_from_json(decrypt_blob(key, blob))
+
+
 def _identity_to_json(identity: IdentityKeys) -> bytes:
     obj = {
         "username": identity.username,
@@ -952,6 +964,12 @@ class ServerStore:
                 created REAL NOT NULL,
                 reply_to TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS identity_backups (
+                username TEXT PRIMARY KEY,
+                salt BLOB NOT NULL,
+                blob BLOB NOT NULL,
+                updated REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS group_invites (
                 group_name TEXT NOT NULL,
                 username TEXT NOT NULL,
@@ -978,6 +996,29 @@ class ServerStore:
                 "ALTER TABLE moment_comments ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''"
             )
         self.conn.commit()
+
+    def save_identity_backup(self, username: str, salt: bytes, blob: bytes) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO identity_backups(username, salt, blob, updated)
+                VALUES(?,?,?,?)
+                ON CONFLICT(username) DO UPDATE SET
+                    salt=excluded.salt,
+                    blob=excluded.blob,
+                    updated=excluded.updated
+                """,
+                (username, salt, blob, time.time()),
+            )
+
+    def get_identity_backup(self, username: str) -> tuple[bytes, bytes] | None:
+        row = self.conn.execute(
+            "SELECT salt, blob FROM identity_backups WHERE username=?",
+            (username,),
+        ).fetchone()
+        if not row:
+            return None
+        return row[0], row[1]
 
     def user_exists(self, username: str) -> bool:
         row = self.conn.execute(

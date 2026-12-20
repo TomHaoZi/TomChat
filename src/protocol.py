@@ -36,6 +36,8 @@ PROTOCOL_TYPES = (
     "register",
     "login_challenge",
     "login",
+    "identity_backup_get",
+    "identity_backup_put",
     "upload_prekeys",
     "fetch_bundle",
     "envelope",

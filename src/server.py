@@ -166,6 +166,7 @@ class ChatServer:
         self.max_users = _env_int("TOMCHAT_MAX_USERS", 0)
         self.register_per_hour = _env_int("TOMCHAT_REGISTER_PER_HOUR", 0)
         self._register_hits: dict[str, list[float]] = {}
+        self._backup_hits: dict[str, list[float]] = {}
         self._relays: dict[str, dict[str, Any]] = {}
         self._relay_bytes = 0
         self._relay_space = asyncio.Event()
@@ -247,10 +248,15 @@ class ChatServer:
             return await self.on_register(ws, msg)
         if typ == "login":
             return await self.on_login(ws, username, msg)
+        if typ == "identity_backup_get":
+            await self.on_identity_backup_get(ws, msg)
+            return username
         if username is None:
             await ws.send(dumps(error_msg("请先注册或登录")))
             return None
-        if typ == "upload_prekeys":
+        if typ == "identity_backup_put":
+            await self.on_identity_backup_put(ws, username, msg)
+        elif typ == "upload_prekeys":
             await self.on_upload_prekeys(ws, username, msg)
         elif typ == "fetch_bundle":
             await self.on_fetch_bundle(ws, msg)
@@ -383,6 +389,10 @@ class ChatServer:
         if pq_err or pq_opks is None:
             await ws.send(dumps(error_msg(pq_err or "一次性 PQ 预密钥无效")))
             return None
+        backup_fields = self._backup_fields(msg)
+        if isinstance(backup_fields, str):
+            await ws.send(dumps(error_msg(backup_fields)))
+            return None
         self.store.create_user(
             username,
             ik_sign_pub,
@@ -395,6 +405,8 @@ class ChatServer:
             opk_bytes,
             pq_opks,
         )
+        if isinstance(backup_fields, tuple):
+            self.store.save_identity_backup(username, backup_fields[0], backup_fields[1])
         await self._bind(ws, username)
         await ws.send(dumps({"type": "register_ok", "username": username}))
         log.info(
@@ -451,6 +463,73 @@ class ChatServer:
         await self._broadcast_presence()
         await self._push_offline(ws, name)
         return name
+
+    def _backup_fields(self, msg: dict[str, Any]) -> tuple[bytes, bytes] | str | None:
+        if "vault_salt" not in msg and "vault_blob" not in msg:
+            return None
+        salt = b64d(msg.get("vault_salt"))
+        blob = b64d(msg.get("vault_blob"))
+        if salt is None or len(salt) != 16 or blob is None or not (64 <= len(blob) <= 60000):
+            return "账号登录资料不完整"
+        return salt, blob
+
+    def _store_backup_fields(self, username: str, msg: dict[str, Any]) -> str | None:
+        parsed = self._backup_fields(msg)
+        if parsed is None:
+            return None
+        if isinstance(parsed, str):
+            return parsed
+        salt, blob = parsed
+        self.store.save_identity_backup(username, salt, blob)
+        return None
+
+    def _allow_backup_get(self, ws: Any) -> bool:
+        peer = getattr(ws, "remote_address", None)
+        ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        now = time.monotonic()
+        window = 600.0
+        hits = [stamp for stamp in self._backup_hits.get(ip, []) if now - stamp < window]
+        if len(hits) >= 30:
+            self._backup_hits[ip] = hits
+            return False
+        hits.append(now)
+        self._backup_hits[ip] = hits
+        return True
+
+    async def on_identity_backup_get(self, ws: Any, msg: dict[str, Any]) -> None:
+        username = str(msg.get("username") or "")
+        validate_username(username)
+        if not self._allow_backup_get(ws):
+            await ws.send(dumps(error_msg("尝试次数过多，请稍后再试")))
+            return
+        if not self.store.user_exists(username):
+            await ws.send(dumps(error_msg("用户不存在")))
+            return
+        backup = self.store.get_identity_backup(username)
+        if backup is None:
+            await ws.send(dumps(error_msg("这个账号还不能在新电脑上登录")))
+            return
+        salt, blob = backup
+        await ws.send(
+            dumps(
+                {
+                    "type": "identity_backup",
+                    "username": username,
+                    "salt": b64e(salt),
+                    "blob": b64e(blob),
+                }
+            )
+        )
+
+    async def on_identity_backup_put(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        parsed = self._backup_fields(msg)
+        if not isinstance(parsed, tuple):
+            await ws.send(dumps(error_msg(parsed or "账号登录资料不完整")))
+            return
+        salt, blob = parsed
+        self.store.save_identity_backup(username, salt, blob)
+        await ws.send(dumps({"type": "identity_backup_ok", "username": username}))
+        log.info("identity backup user=%s", username)
 
     async def _bind(self, ws: Any, username: str) -> None:
         old = self.online.get(username)

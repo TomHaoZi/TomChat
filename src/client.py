@@ -133,7 +133,7 @@ from src.protocol import (
     unpack_blob_frame,
     validate_username,
 )
-from src.store import ClientStore
+from src.store import ClientStore, open_identity_backup, seal_identity_backup
 from src.transport import connect_kwargs, tune_tcp, websocket_uri
 from src.x3dh import (
     X3DHError,
@@ -577,6 +577,14 @@ class ChatEngine:
         self.store.save_identity(self.identity)
         await self._push_prekeys(opk_created, pq_created)
 
+    async def _backup_payload(self) -> dict[str, str | None]:
+        salt, blob = await asyncio.to_thread(seal_identity_backup, self.password, self.identity)
+        return {"vault_salt": b64e(salt), "vault_blob": b64e(blob)}
+
+    async def _push_identity_backup(self) -> None:
+        payload = {"type": "identity_backup_put", **(await self._backup_payload())}
+        await self.request(payload, "identity_backup_ok")
+
     async def _register(self) -> None:
         await self.request(
             {
@@ -594,6 +602,7 @@ class ChatEngine:
                     {"pub": b64e(item.pub), "sig": b64e(item.signature)}
                     for item in self.identity.pq_opks
                 ],
+                **(await self._backup_payload()),
             },
             "register_ok",
         )
@@ -606,6 +615,11 @@ class ChatEngine:
             {"type": "login", "username": self.username, "signature": b64e(sig)},
             "login_ok",
         )
+        try:
+            await self._push_identity_backup()
+        except Exception:
+            # 旧服务器还没有这份资料时，本机登录仍然继续。
+            self.last_error = "账号登录资料将在下次登录时同步"
 
     async def _reader(self) -> None:
         try:
@@ -3098,6 +3112,10 @@ class ChatEngine:
             if consumed_pq is not None:
                 self.identity.take_pq_opk(consumed_pq)
             self.store.save_identity(self.identity)
+            try:
+                await self._push_identity_backup()
+            except Exception:
+                self.last_error = "账号登录资料将在下次登录时同步"
         if self.sessions.get(sender) is state:
             self.store.save_session(sender, state)
         else:
@@ -3118,6 +3136,10 @@ class ChatEngine:
                 except Exception:
                     # 明文已经认证成功且状态已提交；补池失败不能把消息伪装成解密失败。
                     self.last_error = "预密钥补充将在下次登录重试"
+                try:
+                    await self._push_identity_backup()
+                except Exception:
+                    self.last_error = "账号登录资料将在下次登录时同步"
         return text, verified_group, verified_kind, file_meta, {
             "thread": thread,
             "thread_title": thread_title,
@@ -3626,6 +3648,53 @@ def _history_text(engine: ChatEngine) -> str:
     for sender, body, _ts in engine.store.get_history(conv):
         lines.append(f"{sender}: {display_text(body, engine.store.path)}")
     return "\n".join(lines) if lines else "这个会话还没有消息"
+
+
+async def restore_account_vault(uri: str, username: str, password: str, db_path: str) -> None:
+    """新电脑上没有本地账号时，用口令打开服务器上的加密身份，再写入本机。"""
+    validate_username(username)
+    request_id = uuid.uuid4().hex
+    async with websockets.connect(uri, **connect_kwargs()) as ws:
+        tune_tcp(ws)
+        await ws.send(
+            dumps(
+                {
+                    "type": "identity_backup_get",
+                    "username": username,
+                    "request_id": request_id,
+                }
+            )
+        )
+        raw = await asyncio.wait_for(ws.recv(), timeout=20)
+    if not isinstance(raw, str):
+        raise ProtocolError("服务器返回了无法识别的登录资料")
+    msg = loads(raw)
+    if msg.get("type") == "error":
+        message = str(msg.get("message") or "服务器错误")
+        if "不存在" in message:
+            raise ProtocolError("账号不存在，请先注册")
+        if "还不能在新电脑上登录" in message:
+            raise ProtocolError("这个账号要先在原来的电脑上登录一次，才能在这台电脑登录")
+        raise ProtocolError(message)
+    if msg.get("type") != "identity_backup":
+        raise ProtocolError("服务器没有返回登录资料")
+    salt = b64d(msg.get("salt"))
+    blob = b64d(msg.get("blob"))
+    if salt is None or blob is None:
+        raise ProtocolError("登录资料不完整")
+    try:
+        identity = await asyncio.to_thread(open_identity_backup, password, salt, blob)
+    except Exception as exc:
+        raise ProtocolError("口令不对") from exc
+    if identity.username != username:
+        raise ProtocolError("登录资料和用户名不一致")
+    store = ClientStore(db_path)
+    try:
+        if store.exists():
+            raise ProtocolError("这台电脑已经有这个账号，请直接登录")
+        store.create(password, identity)
+    finally:
+        store.close()
 
 
 async def command_loop(engine: ChatEngine) -> None:
