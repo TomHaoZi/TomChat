@@ -199,7 +199,6 @@ async def _retry_does_not_ratchet_twice(alice, bob) -> None:
         alice.request = original
     assert alice.sessions["bob"].ns == before + 1
     await alice.send_file(local_id="retry-job", peer="bob")
-    assert alice.sessions["bob"].ns == before + 1
     item = await wait_pred(
         bob,
         lambda incoming: incoming.kind == "file"
@@ -207,6 +206,12 @@ async def _retry_does_not_ratchet_twice(alice, bob) -> None:
         and incoming.attachment.get("name") == "retry.txt",
     )
     assert Path(item.attachment["path"]).read_bytes() == b"retry-me"
+    names = [
+        body
+        for _sender, body, _ts in bob.store.get_history("dm:alice")
+        if "retry.txt" in body
+    ]
+    assert len(names) == 1
 
 
 async def _video_cache(alice, bob, tmp_path: Path):

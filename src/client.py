@@ -79,7 +79,7 @@ from src.attachments import (
 )
 from src.fileio import pwrite
 from src.direct_call import DIRECT_WAIT, DirectCall
-from src.direct_file import DirectFileOffer, clean_direct, receive_direct
+from src.direct_file import DirectFileOffer, DirectFilePull, clean_direct, clean_peer_candidates
 from src.voice import (
     MAX_VOICE_MS,
     MIN_VOICE_MS,
@@ -149,6 +149,27 @@ console = Console()
 CHUNK_WINDOW = 8
 BLOB_TIMEOUT = 120.0
 IMAGE_PREVIEW_LIMIT = 12 * 1024 * 1024
+
+
+def _clean_file_peer(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError
+    file_id = raw.get("id")
+    if not isinstance(file_id, str) or len(file_id) != 32:
+        raise ValueError
+    try:
+        bytes.fromhex(file_id)
+    except ValueError as exc:
+        raise ValueError from exc
+    udp = clean_peer_candidates(raw.get("udp"))
+    if not udp:
+        raise ValueError
+    direct = None
+    if "direct" in raw:
+        direct = clean_direct(raw.get("direct"))
+        if direct is None:
+            raise ValueError
+    return {"id": file_id, "udp": udp, "direct": direct}
 
 
 def split_dm_conv(conv: str) -> tuple[str, str | None]:
@@ -234,6 +255,8 @@ class ChatEngine:
     _incoming_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _incoming_done: set[str] = field(default_factory=set)
     _outgoing_files: dict[str, asyncio.Task] = field(default_factory=dict)
+    _direct_offers: dict[str, tuple[DirectFileOffer, list[str]]] = field(default_factory=dict)
+    _direct_pulls: dict[str, DirectFilePull] = field(default_factory=dict)
     on_file_progress: Any = None
     on_call: Any = None
     on_call_audio: Any = None
@@ -1014,7 +1037,10 @@ class ChatEngine:
         session = self._call
         if session is None or session.phase != "incoming":
             raise ProtocolError("没有来电")
-        cands = self._direct.local_candidates() if self._direct is not None else []
+        if self._direct is not None:
+            cands = self._direct.add_mapped(self._direct.mapped)
+        else:
+            cands = []
         await self._send_call_signal(session.peer, "accept", session.call_id, cands=cands)
         if self._call is session and session.phase == "incoming":
             self._activate_call(session)
@@ -1105,6 +1131,11 @@ class ChatEngine:
             timer.cancel()
         session.phase = "active"
         session.started = time.time()
+        # 打洞还没完成时先走服务器，声音马上出去。打通后媒体改走直连。
+        if self._direct is not None and self._direct.ready:
+            session.path = "direct"
+        else:
+            session.path = "relay"
         self._call_out = asyncio.Queue()
         self._call_pump_task = asyncio.create_task(self._call_audio_pump())
         self._emit_call()
@@ -1404,16 +1435,6 @@ class ChatEngine:
                 session = self._call
                 if session is None or session.phase != "active":
                     continue
-                waited = 0.0
-                while (
-                    self._call is session
-                    and session.phase == "active"
-                    and not (self._direct is not None and self._direct.ready)
-                    and session.path != "relay"
-                    and waited < DIRECT_WAIT
-                ):
-                    await asyncio.sleep(0.02)
-                    waited += 0.02
                 if self._call is not session or session.phase != "active":
                     continue
                 if not (self._direct is not None and self._direct.ready) and session.path != "relay":
@@ -1649,6 +1670,7 @@ class ChatEngine:
                 )
                 await offer.start()
                 record["direct"] = offer.info()
+                self._watch_file_offer(offer, recipients)
                 self.store.save_file_job(local_id, record)
             delivered = 0
             try:
@@ -1728,7 +1750,89 @@ class ChatEngine:
         self._progress(local_id, size, size)
         return str(record["history"])
 
+    def _watch_file_offer(self, offer: DirectFileOffer, recipients: list[str]) -> None:
+        file_id = offer.file_id.hex()
+        self._direct_offers[file_id] = (offer, list(recipients))
+
+        def mapped(_mapped: str, current: DirectFileOffer = offer, peers: list[str] = list(recipients)) -> None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(self._announce_file_direct(current, peers))
+
+        offer.on_mapped = mapped
+
+    async def _announce_file_direct(self, offer: DirectFileOffer, recipients: list[str]) -> None:
+        info = offer.info()
+        for peer in recipients:
+            try:
+                await self._send_file_peer(peer, offer.file_id, info.get("udp") or [], info)
+            except Exception:
+                self.last_error = "直连地址没有发出去"
+
+    async def _send_file_peer(
+        self,
+        peer: str,
+        file_id: bytes,
+        udp: list[str],
+        direct: dict | None = None,
+    ) -> None:
+        body: dict[str, Any] = {"id": file_id.hex(), "udp": list(udp)[:12]}
+        cleaned = clean_direct(direct) if direct is not None else None
+        if cleaned is not None:
+            body["direct"] = cleaned
+        lock = self._peer_locks.setdefault(peer, asyncio.Lock())
+        async with lock:
+            await self._flush_outbox(peer)
+            state = await self._ensure_session_for_send(peer)
+            x3dh = self.pending_x3dh.get(peer)
+            inner = json.dumps(
+                {
+                    "v": 1,
+                    "text": "",
+                    "group": None,
+                    "kind": "file_peer",
+                    "gstate": None,
+                    "peer": body,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            msg, message_key = encrypt(state, inner)
+            del message_key
+            payload = encode_ratchet_payload(msg, x3dh=x3dh, group=None, kind="file_peer")
+            self.store.save_session_with_outbox(peer, state, payload)
+            await self.request(
+                {
+                    "type": "envelope",
+                    "from": self.username,
+                    "to": peer,
+                    "payload": payload,
+                },
+                "envelope_ok",
+            )
+            self.store.delete_outbox(peer)
+            if x3dh is not None:
+                self.pending_x3dh.pop(peer, None)
+
+    def _on_file_peer(self, sender: str, raw: object) -> None:
+        if not isinstance(raw, dict):
+            return
+        file_id = str(raw.get("id") or "")
+        udp = clean_peer_candidates(raw.get("udp"))
+        watched = self._direct_offers.get(file_id)
+        if watched is not None and udp:
+            offer, recipients = watched
+            if sender in recipients:
+                offer.add_peer(udp)
+        direct = clean_direct(raw.get("direct"))
+        pull = self._direct_pulls.get(file_id)
+        if pull is not None and direct is not None:
+            pull.update_sender(direct)
+
     async def _close_file_offer(self, offer: DirectFileOffer) -> None:
+        self._direct_offers.pop(offer.file_id.hex(), None)
         try:
             await offer.close()
         finally:
@@ -2159,6 +2263,9 @@ class ChatEngine:
         if verified_kind == "call":
             await self._on_call_signal(sender, extra.get("call"))
             return
+        if verified_kind == "file_peer":
+            self._on_file_peer(sender, extra.get("peer"))
+            return
         conv, new_thread = self._accept_thread(sender, verified_group, extra)
         if verified_kind == "thread_init":
             if new_thread:
@@ -2553,8 +2660,23 @@ class ChatEngine:
                 await asyncio.to_thread(write_piece, index, ciphertext)
                 self._progress(local_id, min(meta.size, (index + 1) * max(1, meta.size // max(meta.chunks, 1))), max(meta.size, 1))
 
+        pull = DirectFilePull(direct, meta.file_id, meta.key, meta.chunks, write_chunk)
+        self._direct_pulls[blob_id] = pull
         try:
-            await receive_direct(direct, meta.file_id, meta.key, meta.chunks, write_chunk)
+            await pull.start()
+            sender = str(record.get("sender") or "")
+            if sender and sender != self.username:
+                await self._send_file_peer(sender, meta.file_id, pull.candidates())
+
+                def mapped(_mapped: str, current: DirectFilePull = pull, peer: str = sender) -> None:
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        return
+                    loop.create_task(self._send_file_peer(peer, meta.file_id, current.candidates()))
+
+                pull.on_mapped = mapped
+            await pull.run()
             if media:
                 def verify_cache() -> None:
                     digest = hashlib.sha256()
@@ -2586,6 +2708,8 @@ class ChatEngine:
                 partial.unlink(missing_ok=True)
             return False
         finally:
+            self._direct_pulls.pop(blob_id, None)
+            pull.close()
             if media and "pack" in locals():
                 pack.close()
             if not media and "out" in locals() and out >= 0:
@@ -2900,11 +3024,13 @@ class ChatEngine:
             verified_group = inner.get("group")
             verified_kind = inner.get("kind", "chat")
             verified_gstate = inner.get("gstate")
-            if verified_kind not in {"chat", "group_meta", "file", "thread_init", "call"}:
+            if verified_kind not in {"chat", "group_meta", "file", "thread_init", "call", "file_peer"}:
                 raise ValueError
             if verified_kind == "thread_init" and verified_group:
                 raise ValueError
             if verified_kind == "call" and verified_group:
+                raise ValueError
+            if verified_kind == "file_peer" and verified_group:
                 raise ValueError
             thread = _thread_token(inner.get("thread"))
             thread_title = inner.get("thread_title")
@@ -2930,6 +3056,7 @@ class ChatEngine:
             voice = None
             call = None
             direct = None
+            peer_info = None
             if verified_kind == "file":
                 if not isinstance(file_payload, dict):
                     raise ValueError
@@ -2941,6 +3068,10 @@ class ChatEngine:
             if verified_kind == "call":
                 call = parse_call_body(inner.get("call"))
             elif inner.get("call") is not None:
+                raise ValueError
+            if verified_kind == "file_peer":
+                peer_info = _clean_file_peer(inner.get("peer"))
+            elif inner.get("peer") is not None:
                 raise ValueError
         except (
             UnicodeDecodeError,
@@ -2987,6 +3118,7 @@ class ChatEngine:
             "voice": voice,
             "call": call,
             "direct": direct if verified_kind == "file" else None,
+            "peer": peer_info if verified_kind == "file_peer" else None,
         }
 
     def _apply_social(self, msg: dict[str, Any]) -> None:
