@@ -1,12 +1,12 @@
 {
-  "version": "1.2.5",
+  "version": "1.2.6",
   "notes": "打开 TomChat 后如果有新版本，点「立即更新」即可，不用重新下载安装。",
   "windows": {
     "name": "TomChat-Setup.exe",
-    "sha256": "9005452637392fb2ef5fa26f7d9d343f968b81dbe2cb39821bd5a1547e37d55c"
+    "sha256": "7edddf4f97d079e1891f97e17e4112906a2d05e91c7e8c2e7f4d4930c365b348"
   },
   "macos": {
     "name": "TomChat-macOS.zip",
-    "sha256": "fc11f232e12bf14dc9b364ed7f48c11f02319dd60ea9e672e9864790851747d2"
+    "sha256": "0010fe98cb94bc064b2788a7c504aa5608840db131c1a9d01d617e565f64c5f5"
   }
 }
