@@ -27,6 +27,17 @@ for discovery_file in DISCOVERY_FILES:
         datas.append((str(discovery_file), "packaging"))
 datas.append((str(ROOT / "src" / "gui" / "quick" / "qml"), "src/gui/quick/qml"))
 
+# 自检会逐个导入这份清单，漏打包的模块在发布前就会暴露出来。
+SRC_MODULES = sorted(
+    ".".join(path.relative_to(ROOT).with_suffix("").parts).removesuffix(".__init__")
+    for path in (ROOT / "src").rglob("*.py")
+    if "__pycache__" not in path.parts
+)
+MODULE_LIST = ROOT / "build" / "bundled-modules.txt"
+MODULE_LIST.parent.mkdir(parents=True, exist_ok=True)
+MODULE_LIST.write_text("\n".join(SRC_MODULES) + "\n", encoding="utf-8")
+datas.append((str(MODULE_LIST), "packaging"))
+
 # Windows 上 cryptography 的 _rust.pyd 依赖这些 DLL。
 # Python 3.15 的 abi3t 扩展还要 python3t.dll，它在 abi3t-compat 目录里。
 binaries = []
@@ -64,6 +75,7 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=[
+        *SRC_MODULES,
         "src.gui.app",
         "src.gui.quick.app",
         "src.gui.quick.controller",

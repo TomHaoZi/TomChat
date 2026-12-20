@@ -227,7 +227,7 @@ bash packaging/build_macos.sh
 pwsh -File packaging\build_windows.ps1
 ```
 
-macOS 得到 `dist/release/TomChat-macOS.zip`，解开后打开 `TomChat.app`。Windows 得到 `dist/release/TomChat-Setup.exe`，双击安装后直接打开。免安装压缩包是 `TomChat-Windows.zip`。
+macOS 得到 `dist/release/TomChat-macOS.zip`，解开后打开 `TomChat.app`。Windows 得到 `dist/release/TomChat-Setup.exe`，双击安装后直接打开。
 
 三个窗口都在线之后，在 alice 这边按这个顺序点：
 

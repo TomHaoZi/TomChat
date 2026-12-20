@@ -170,9 +170,12 @@ def apply_update(package: Path) -> None:
     if target is None:
         raise RuntimeError("请先安装 TomChat，再在软件里更新")
     if sys.platform == "win32":
-        subprocess.Popen(
-            [str(package), "/VERYSILENT", "/NORESTART", "/CLOSEAPPLICATIONS"],
-            close_fds=True,
+        # 安装包要管理员权限，直接 Popen 会报 740（需要提升权限）。
+        # runas 会弹出 UAC 确认，用户点「是」后静默安装并重新打开。
+        os.startfile(  # type: ignore[attr-defined]
+            str(package),
+            "runas",
+            "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /SUPPRESSMSGBOXES",
         )
         return
     if sys.platform != "darwin":

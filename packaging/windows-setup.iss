@@ -29,6 +29,10 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项:"; Flags: checkedonce
 
+[InstallDelete]
+; 先清掉旧版本的运行库目录，新旧文件混在一起会导致缺包或加载到旧 DLL。
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "..\dist\TomChat\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\packaging\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall

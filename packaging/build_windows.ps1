@@ -1,4 +1,4 @@
-﻿# 在 Windows 上打出可直接安装的 TomChat-Setup.exe，并保留免安装压缩包。
+﻿# 在 Windows 上打出可直接安装的 TomChat-Setup.exe。
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
@@ -88,17 +88,25 @@ foreach ($Name in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "p
   }
 }
 
-$Check = Start-Process -FilePath (Join-Path $Root "dist\TomChat\TomChat.exe") -ArgumentList "--self-check" -Wait -PassThru
-if ($Check.ExitCode -ne 0) {
-  throw "打包后的 TomChat.exe 启动自检失败，退出码 $($Check.ExitCode)"
+function Invoke-SelfCheck([string]$Exe, [string]$Label) {
+  $Log = Join-Path $env:TEMP "tomchat-self-check-$Label.txt"
+  if (Test-Path $Log) { Remove-Item -Force $Log }
+  $env:TOMCHAT_SELF_CHECK_LOG = $Log
+  $Check = Start-Process -FilePath $Exe -ArgumentList "--self-check" -Wait -PassThru
+  Remove-Item Env:\TOMCHAT_SELF_CHECK_LOG
+  if (Test-Path $Log) { Get-Content -Encoding UTF8 $Log | Write-Host }
+  if ($Check.ExitCode -ne 0) {
+    throw "$Label 的 TomChat.exe 自检失败，退出码 $($Check.ExitCode)"
+  }
 }
+
+Invoke-SelfCheck (Join-Path $Root "dist\TomChat\TomChat.exe") "打包目录"
 
 $Readme = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "packaging\windows-readme.txt")
 $Utf8Bom = New-Object System.Text.UTF8Encoding $true
 [System.IO.File]::WriteAllText((Join-Path $Root "dist\TomChat\使用说明.txt"), $Readme, $Utf8Bom)
 
 New-Item -ItemType Directory -Force -Path dist\release | Out-Null
-Compress-Archive -Path dist\TomChat -DestinationPath dist\release\TomChat-Windows.zip -Force
 
 $Redist = Join-Path $Root "packaging\vc_redist.x64.exe"
 if (-not (Test-Path $Redist)) {
@@ -117,8 +125,22 @@ if (-not $Iscc) {
   throw "没有找到 Inno Setup，无法生成 TomChat-Setup.exe"
 }
 & $Iscc (Join-Path $Root "packaging\windows-setup.iss")
-if (-not (Test-Path (Join-Path $Root "dist\release\TomChat-Setup.exe"))) {
+$Setup = Join-Path $Root "dist\release\TomChat-Setup.exe"
+if (-not (Test-Path $Setup)) {
   throw "TomChat-Setup.exe 没有生成"
 }
+
+# 用户拿到的是安装包，不是打包目录。真装一遍，再对装好的程序自检。
+$InstallDir = Join-Path $env:TEMP "TomChat-install-check"
+if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
+$Install = Start-Process -FilePath $Setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/MERGETASKS=!desktopicon", "/DIR=`"$InstallDir`"" -Wait -PassThru
+if ($Install.ExitCode -ne 0) {
+  throw "TomChat-Setup.exe 安装失败，退出码 $($Install.ExitCode)"
+}
+Get-Process TomChat -ErrorAction SilentlyContinue | Stop-Process -Force
+Invoke-SelfCheck (Join-Path $InstallDir "TomChat.exe") "安装后"
+$Uninstall = Join-Path $InstallDir "unins000.exe"
+if (Test-Path $Uninstall) {
+  Start-Process -FilePath $Uninstall -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait | Out-Null
+}
 Write-Host "Windows 安装包：dist\release\TomChat-Setup.exe"
-Write-Host "Windows 运行包：dist\release\TomChat-Windows.zip"
