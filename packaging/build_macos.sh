@@ -15,6 +15,8 @@ fi
 source .venv-pack/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt 'pyinstaller>=6.11'
+# iCloud 同步目录会给文件打上 hidden 标记，Qt 扫描插件目录时会跳过它们。
+chflags -R nohidden .venv-pack
 
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"

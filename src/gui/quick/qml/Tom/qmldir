@@ -1,0 +1,36 @@
+module Tom
+singleton Theme 1.0 Theme.qml
+Icon 1.0 Icon.qml
+Avatar 1.0 Avatar.qml
+RoundImage 1.0 RoundImage.qml
+IconButton 1.0 IconButton.qml
+Badge 1.0 Badge.qml
+WxButton 1.0 WxButton.qml
+WxField 1.0 WxField.qml
+SearchBox 1.0 SearchBox.qml
+Toast 1.0 Toast.qml
+WxMenu 1.0 WxMenu.qml
+WxMenuItem 1.0 WxMenuItem.qml
+WxSwitch 1.0 WxSwitch.qml
+WxScrollBar 1.0 WxScrollBar.qml
+WxDialog 1.0 WxDialog.qml
+NavBar 1.0 NavBar.qml
+ChatList 1.0 ChatList.qml
+ChatPane 1.0 ChatPane.qml
+MessageDelegate 1.0 MessageDelegate.qml
+Composer 1.0 Composer.qml
+ChatInfo 1.0 ChatInfo.qml
+ContactsList 1.0 ContactsList.qml
+ContactPane 1.0 ContactPane.qml
+MomentsPage 1.0 MomentsPage.qml
+FilesPage 1.0 FilesPage.qml
+RoomsPage 1.0 RoomsPage.qml
+SettingsWindow 1.0 SettingsWindow.qml
+CallWindow 1.0 CallWindow.qml
+ImageViewer 1.0 ImageViewer.qml
+VideoPlayer 1.0 VideoPlayer.qml
+PeoplePicker 1.0 PeoplePicker.qml
+LoginWindow 1.0 LoginWindow.qml
+MainWindow 1.0 MainWindow.qml
+EmptyState 1.0 EmptyState.qml
+WxTip 1.0 WxTip.qml

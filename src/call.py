@@ -48,6 +48,37 @@ class CallSession:
     peer_cands: list[str] = field(default_factory=list)
 
 
+CALL_NOTE_TAG = "\x01call:"
+
+
+def encode_call_note(outgoing: bool, media: str, text: str) -> str:
+    media = "video" if media == "video" else "audio"
+    return f"{CALL_NOTE_TAG}{'out' if outgoing else 'in'}:{media}|{text}"
+
+
+def decode_call_note(body: str) -> tuple[bool, str, str] | None:
+    """返回 (是否我打出去的, audio/video, 显示文字)；不是通话记录时返回 None。"""
+    if not isinstance(body, str) or not body.startswith(CALL_NOTE_TAG):
+        return None
+    head, sep, text = body[len(CALL_NOTE_TAG):].partition("|")
+    direction, _, media = head.partition(":")
+    if not sep or direction not in {"out", "in"} or media not in CALL_MEDIA:
+        return None
+    return direction == "out", media, text
+
+
+def plain_call_note(body: str) -> str:
+    note = decode_call_note(body)
+    return note[2] if note else body
+
+
+def call_note_preview(body: str) -> str | None:
+    note = decode_call_note(body)
+    if note is None:
+        return None
+    return "[视频通话]" if note[1] == "video" else "[语音通话]"
+
+
 def format_call_clock(seconds: int) -> str:
     total = max(0, int(seconds))
     hours, rem = divmod(total, 3600)

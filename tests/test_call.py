@@ -10,6 +10,7 @@ import websockets
 
 from src.call import (
     FRAME_BYTES,
+    decode_call_note,
     format_call_clock,
     invite_is_fresh,
     open_frame,
@@ -103,7 +104,16 @@ async def _wait_phase(engine: ChatEngine, phase: str, timeout: float = 6.0):
 
 
 def _bodies(engine: ChatEngine, peer: str) -> list[str]:
-    return [body for _sender, body, _ts in engine.store.get_history(f"dm:{peer}")]
+    rows = []
+    for _sender, body, _ts in engine.store.get_history(f"dm:{peer}"):
+        note = decode_call_note(body)
+        rows.append(note[2] if note else body)
+    return rows
+
+
+def _notes(engine: ChatEngine, peer: str) -> list[tuple[bool, str, str]]:
+    found = (decode_call_note(body) for _sender, body, _ts in engine.store.get_history(f"dm:{peer}"))
+    return [note for note in found if note]
 
 
 async def _call(tmp_path: Path) -> None:
@@ -197,8 +207,10 @@ async def _call(tmp_path: Path) -> None:
 
             await alice.call_hangup()
             await _wait_phase(bob, "idle")
-            assert any(line.startswith("语音通话 ") for line in _bodies(alice, "bob"))
-            assert any(line.startswith("语音通话 ") for line in _bodies(bob, "alice"))
+            assert (True, "audio", _bodies(alice, "bob")[-1]) == _notes(alice, "bob")[-1]
+            assert _notes(alice, "bob")[-1][2].startswith("通话时长 ")
+            assert _notes(bob, "alice")[-1][:2] == (False, "audio")
+            assert _notes(bob, "alice")[-1][2].startswith("通话时长 ")
 
             await alice.call_invite("bob")
             await _wait_phase(bob, "incoming")

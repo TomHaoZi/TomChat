@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import shutil
 import time
@@ -37,6 +38,8 @@ from src.call import (
     RING_TIMEOUT,
     CallSession,
     elapsed_seconds,
+    encode_call_note,
+    plain_call_note,
     format_call_clock,
     invite_is_fresh,
     open_frame,
@@ -146,6 +149,7 @@ from src.x3dh import (
 )
 
 console = Console()
+log = logging.getLogger("tomchat.client")
 CHUNK_WINDOW = 8
 BLOB_TIMEOUT = 120.0
 IMAGE_PREVIEW_LIMIT = 12 * 1024 * 1024
@@ -634,25 +638,11 @@ class ChatEngine:
         try:
             async for raw in self.ws:
                 if not isinstance(raw, str):
-                    data = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
-                    frame = unpack_blob_frame(data)
-                    if frame is not None:
-                        _kind, request_id, file_id, index, blob = frame
-                        waiter = self._waiters.get(request_id)
-                        if waiter is not None and not waiter.done():
-                            waiter.set_result(
-                                {
-                                    "type": "blob_fetch_ok",
-                                    "id": file_id,
-                                    "idx": index,
-                                    "_bin": blob,
-                                    "request_id": request_id,
-                                }
-                            )
-                        continue
-                    call = unpack_call_frame(data)
-                    if call is not None:
-                        await self._on_call_media(call)
+                    try:
+                        await self._on_binary(raw if isinstance(raw, (bytes, bytearray)) else bytes(raw))
+                    except Exception:
+                        # 一帧坏数据只丢这一帧，不能把整条连接拖断。
+                        log.warning("丢弃一帧无法处理的二进制数据", exc_info=True)
                     continue
                 try:
                     msg = loads(raw)
@@ -678,8 +668,10 @@ class ChatEngine:
                     typ == "error" and not delivered
                 ):
                     await self._incoming_raw.put(msg)
+        except websockets.ConnectionClosed as exc:
+            log.info("连接关闭 code=%s reason=%s", exc.code, exc.reason)
         except Exception:
-            pass
+            log.warning("读取循环异常退出", exc_info=True)
         finally:
             self.connected = False
             self.online_users.clear()
@@ -689,6 +681,26 @@ class ChatEngine:
                     future.set_exception(ProtocolError("连接断开"))
             if not self._dropping:
                 await self.inbox.put(Incoming("系统", "连接断开", None, "sys", "连接断开"))
+
+    async def _on_binary(self, data: bytes) -> None:
+        frame = unpack_blob_frame(data)
+        if frame is not None:
+            _kind, request_id, file_id, index, blob = frame
+            waiter = self._waiters.get(request_id)
+            if waiter is not None and not waiter.done():
+                waiter.set_result(
+                    {
+                        "type": "blob_fetch_ok",
+                        "id": file_id,
+                        "idx": index,
+                        "_bin": blob,
+                        "request_id": request_id,
+                    }
+                )
+            return
+        call = unpack_call_frame(data)
+        if call is not None:
+            await self._on_call_media(call)
 
     async def _processor(self) -> None:
         while True:
@@ -1110,8 +1122,7 @@ class ChatEngine:
         queue.put_nowait(bytes(pcm))
 
     def _call_duration_text(self, session: CallSession) -> str:
-        kind = "视频通话" if session.media == "video" else "语音通话"
-        return f"{kind} {format_call_clock(elapsed_seconds(session.started))}"
+        return f"通话时长 {format_call_clock(elapsed_seconds(session.started))}"
 
     def _call_history_conv(self, peer: str) -> str:
         best_conv = f"dm:{peer}"
@@ -1151,7 +1162,7 @@ class ChatEngine:
         self._stop_call_tasks()
         self._emit_call()
         if text:
-            self._write_call_note(peer, text)
+            self._write_call_note(peer, encode_call_note(session.role == "caller", session.media, text))
 
     def _activate_call(self, session: CallSession) -> None:
         if self._call is not session:
@@ -3734,7 +3745,7 @@ async def legacy_command_loop(engine: ChatEngine) -> None:
             console.print(Text(item.error, style="bold red"))
             return
         if item.kind in {"sys", "group_meta"} or item.sender == "系统":
-            console.print(Text(item.text, style="yellow"))
+            console.print(Text(plain_call_note(item.text), style="yellow"))
             return
         where = f"#{item.group} " if item.group else ""
         style = "green" if item.sender == engine.username else "white"

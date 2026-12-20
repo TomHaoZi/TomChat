@@ -25,6 +25,7 @@ if PUBLIC_URI.is_file():
 for discovery_file in DISCOVERY_FILES:
     if discovery_file.is_file():
         datas.append((str(discovery_file), "packaging"))
+datas.append((str(ROOT / "src" / "gui" / "quick" / "qml"), "src/gui/quick/qml"))
 
 # Windows 上 cryptography 的 _rust.pyd 依赖这些 DLL。
 # Python 3.15 的 abi3t 扩展还要 python3t.dll，它在 abi3t-compat 目录里。
@@ -64,6 +65,13 @@ a = Analysis(
     datas=datas,
     hiddenimports=[
         "src.gui.app",
+        "src.gui.quick.app",
+        "src.gui.quick.controller",
+        "src.gui.quick.models",
+        "src.gui.quick.images",
+        "src.gui.quick.audio",
+        "src.gui.quick.wxicons",
+        "src.gui.permissions",
         "src.gui.main_window",
         "src.gui.login_dialog",
         "src.gui.room_page",
@@ -83,6 +91,9 @@ a = Analysis(
         "PySide6.QtMultimedia",
         "PySide6.QtMultimediaWidgets",
         "PySide6.QtSvg",
+        "PySide6.QtQml",
+        "PySide6.QtQuick",
+        "PySide6.QtQuickControls2",
         "rich",
         *collect_submodules("aiortc"),
         *collect_submodules("aioice"),
@@ -127,8 +138,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "TomChat",
             "CFBundleDisplayName": "TomChat",
-            "CFBundleShortVersionString": "1.2.8",
-            "CFBundleVersion": "1.2.8",
+            "CFBundleShortVersionString": "1.3.0",
+            "CFBundleVersion": "1.3.0",
             "NSHighResolutionCapable": True,
             "NSMicrophoneUsageDescription": "TomChat 需要麦克风来发送语音和通话。",
             "NSCameraUsageDescription": "TomChat 需要摄像头来进行视频通话。",

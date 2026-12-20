@@ -44,6 +44,7 @@ import src.gui.widgets as gui_widgets
 from src import PROJECT_NAME
 from src.gui.app_pages import DropboxBoard, MomentBoard, MomentComposer, PeoplePanel, ProfileSettings
 from src.attachments import MAX_FILE_BYTES, format_size, guess_mime, media_kind
+from src.call import plain_call_note
 from src.protocol import ProtocolError, validate_group_name
 from src.gui.chat_view import ConvItem, ConversationList, MessageList, group_flags
 from src.gui.icons import paint_icon
@@ -1612,6 +1613,7 @@ class MainWindow(QMainWindow):
             local_id = str(row.get("local_id") or "")
             attachment = row.get("attachment") if isinstance(row.get("attachment"), dict) else None
             shown = str(attachment.get("caption") or "") if attachment else raw
+            shown = plain_call_note(shown) if sender == "系统" else shown
             if hidden_key(conv, sender, ts, raw) in self._hidden:
                 continue
             kind = classify_row(sender, shown, str(row.get("kind") or ""))
@@ -1657,6 +1659,7 @@ class MainWindow(QMainWindow):
         animate: bool = True,
         attachment: dict[str, Any] | None = None,
     ) -> MessageBubble:
+        body = plain_call_note(body) if sender == "系统" else body
         mapped = classify_row(sender, body, "error" if kind == "error" else kind)
         if kind == "error":
             mapped = "security"

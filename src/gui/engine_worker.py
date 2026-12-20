@@ -179,11 +179,16 @@ class EngineWorker(QThread):
             existed = probe.exists()
             probe.conn.close()
         restored = False
-        if config.intent == "login" and not existed:
+        if config.intent in {"login", "auto"} and not existed:
             self.connectionChanged.emit(False, "正在从服务器取回这个账号…")
-            await self._restore_account(config, db_path)
-            restored = True
-            existed = True
+            try:
+                await self._restore_account(config, db_path)
+                restored = True
+                existed = True
+            except ProtocolError as exc:
+                # auto：服务器上还没有这个账号时，下面照常注册新账号。
+                if config.intent != "auto" or "不存在" not in str(exc):
+                    raise
         if config.intent == "register" and existed:
             raise RuntimeError("这台电脑已经有这个账号，请直接登录")
         self.connectionChanged.emit(False, "正在注册…" if config.intent == "register" else "正在解锁本地保险库…")
@@ -340,6 +345,11 @@ class EngineWorker(QThread):
         old = self.engine
         if old is not None:
             await old.close()
+            # 关闭时写下的通话记录等提示还在旧收件箱里，先交给界面。
+            while not old.inbox.empty():
+                item = old.inbox.get_nowait()
+                if not (item.kind == "sys" and item.error == "连接断开"):
+                    self.incoming.emit(asdict(item))
         attempt = 0
         while not self._stopping:
             attempt += 1

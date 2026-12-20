@@ -20,6 +20,7 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from src.call import plain_call_note
 from src.fileio import pread, pwrite
 from src.voice import format_duration, read_voice
 
@@ -715,6 +716,7 @@ def _label(mime: str) -> str:
 
 
 def display_text(body: str, db_path: str | Path | None = None) -> str:
+    body = plain_call_note(body)
     record = parse_history_body(body)
     if record is None:
         return body

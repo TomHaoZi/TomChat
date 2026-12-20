@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 
@@ -72,6 +73,10 @@ def _geometry(spec: str) -> tuple[int, int, int, int] | None:
 
 
 def run(argv: list[str] | None = None) -> int:
+    if os.environ.get("TOMCHAT_CLASSIC_UI") != "1":
+        from src.gui.quick.app import run as run_quick
+
+        return run_quick(argv)
     raw = list(sys.argv if argv is None else argv)
     parser = argparse.ArgumentParser(description=PROJECT_NAME)
     parser.add_argument("--user", default="")
